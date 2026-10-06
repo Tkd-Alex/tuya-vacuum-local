@@ -48,7 +48,6 @@ FEATURES = (
     | VacuumEntityFeature.STOP
     | VacuumEntityFeature.RETURN_HOME
     | VacuumEntityFeature.FAN_SPEED
-    | VacuumEntityFeature.BATTERY
     | VacuumEntityFeature.STATUS
     | VacuumEntityFeature.LOCATE
     | VacuumEntityFeature.SEND_COMMAND
@@ -120,15 +119,6 @@ class TuyaVacuumEntity(CoordinatorEntity, StateVacuumEntity):
         # Fallback to cloud data if no TuyaLocal entity is configured
         st = (self.coordinator.data or {}).get("status", "unknown")
         return STATUS_MAP.get(st, VacuumActivity.IDLE)
-
-    @property
-    def battery_level(self) -> int | None:
-        """Return the battery level from TuyaLocal (if available) or cloud status."""
-        target_state = self._get_target_state()
-        if target_state and "battery_level" in target_state.attributes:
-            return target_state.attributes["battery_level"]
-        return (self.coordinator.data or {}).get("battery")
-
 
     @property
     def extra_state_attributes(self) -> dict:

@@ -33,10 +33,12 @@ Reverse-engineering notes for the Tuya local protocol used by Philips HomeRun
 ### 0x52 — room clean (12-byte block per room, in cleaning order)
 
 ```
-AA 00 LL 52 01 <n>  { <id> 05 00 02 00 <passes-1> <suction> <water> <carpet> 00 FF 01 } × n  <chk>
+AA 00 LL 52 01 <n>  { <id> 05 00 02 00 <passes-1> <suction> <water> FF 00 FF 01 } × n  <chk>
 ```
 suction 1=eco 2=normal 3=high 4=max · water 0=off 1=low 2=medium 3=high ·
-carpet 0/1. In the 0x53 report `passes` is 1-based.
+The tail `FF 00 FF 01` must be sent exactly like the app: with `00 00 FF 01` the
+robot drops the selection after relocalising and returns to the dock.
+In the 0x53 report `passes` is 1-based.
 
 ### 0x50 — per-room preferences (10-byte block)
 

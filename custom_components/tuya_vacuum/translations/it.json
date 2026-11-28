@@ -157,10 +157,6 @@
         "passes": {
           "name": "Passate",
           "description": "Numero di passate (1-5)."
-        },
-        "carpet_boost": {
-          "name": "Potenz. tappeti",
-          "description": "Aumenta l'aspirazione sui tappeti."
         }
       }
     },

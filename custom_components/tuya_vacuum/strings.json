@@ -157,10 +157,6 @@
         "passes": {
           "name": "Passes",
           "description": "Number of passes (1-5)."
-        },
-        "carpet_boost": {
-          "name": "Carpet boost",
-          "description": "Boost suction on carpets."
         }
       }
     },

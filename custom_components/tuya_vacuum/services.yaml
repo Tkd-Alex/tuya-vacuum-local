@@ -26,9 +26,6 @@ clean_rooms:
           min: 1
           max: 5
           mode: box
-    carpet_boost:
-      selector:
-        boolean:
 
 set_room_preferences:
   target:

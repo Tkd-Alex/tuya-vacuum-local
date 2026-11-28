@@ -59,7 +59,13 @@ def b64(data: bytes) -> str:
 
 
 def build_room_clean(jobs: list[RoomJob]) -> bytes:
-    """0x52 — select rooms (in cleaning order) and start immediately."""
+    """0x52 — select rooms (in cleaning order) and start immediately.
+
+    The trailing ``FF 00 FF 01`` must match the official app byte for byte:
+    sending ``00 00 FF 01`` makes the robot drop the selection right after
+    relocalisation and return to the dock (verified 2026-11-28).
+    Carpet boost is not part of this frame; store it with ``build_room_prefs``.
+    """
     payload = [0x01, len(jobs)]
     for j in jobs:
         payload += [
@@ -67,8 +73,7 @@ def build_room_clean(jobs: list[RoomJob]) -> bytes:
             max(0, min(4, j.passes - 1)),
             max(1, min(4, j.suction)),
             max(0, min(3, j.water)),
-            0x01 if j.carpet_boost else 0x00,
-            0x00, 0xFF, 0x01,
+            0xFF, 0x00, 0xFF, 0x01,
         ]
     return frame(CMD_ROOM_CLEAN, payload)
 

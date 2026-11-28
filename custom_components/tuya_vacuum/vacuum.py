@@ -32,7 +32,6 @@ CLEAN_ROOMS_SCHEMA = {
     vol.Optional("suction"): SUCTION_IN,
     vol.Optional("water"): WATER_IN,
     vol.Optional("passes"): vol.All(vol.Coerce(int), vol.Range(min=1, max=5)),
-    vol.Optional("carpet_boost"): cv.boolean,
 }
 ROOM_PREFS_SCHEMA = {
     vol.Required("rooms"): vol.All(cv.ensure_list, [vol.Any(int, cv.string)], vol.Length(min=1)),
@@ -216,9 +215,8 @@ class TuyaVacuum(TuyaVacuumEntity, StateVacuumEntity):
         suction = _parse_param_list(opts.get("suction"), n, protocol.SUCTION_CODES, [j.suction for j in jobs])
         water = _parse_param_list(opts.get("water"), n, protocol.WATER_CODES, [j.water for j in jobs])
         passes = _parse_param_list(opts.get("passes"), n, {}, [j.passes for j in jobs])
-        carpet = bool(opts.get("carpet_boost", False))
         for i, j in enumerate(jobs):
-            j.suction, j.water, j.passes, j.carpet_boost = suction[i], water[i], passes[i], carpet
+            j.suction, j.water, j.passes = suction[i], water[i], passes[i]
         _LOGGER.info("Room clean: %s", jobs)
         await c.async_send_frame(protocol.build_room_clean(jobs))
 

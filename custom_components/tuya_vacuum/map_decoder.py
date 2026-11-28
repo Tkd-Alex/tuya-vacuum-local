@@ -81,6 +81,8 @@ class Room:
     water: int = 0
     center_px: tuple[int, int] | None = None  # in rendered image pixels
     center: tuple[int, int] | None = None  # robot coordinates
+    # Outline as stored by the app, in (row, col) cell units.
+    outline: list[tuple[float, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -107,7 +109,7 @@ class VacuumMap:
         return round(col * self.upc - self.origin_x), round(self.origin_y - row * self.upc)
 
 
-def _parse_rooms(table: bytes) -> list[Room]:
+def _parse_rooms(table: bytes, origin_x: int, origin_y: int, upc: int) -> list[Room]:
     rooms: list[Room] = []
     if len(table) < 2:
         return rooms
@@ -120,10 +122,14 @@ def _parse_rooms(table: bytes) -> list[Room]:
         nlen = table[p + 26]
         name = table[p + 27:p + 27 + min(nlen, 19)].decode("utf-8", "replace")
         vcount = table[p + 46]
+        verts = [struct.unpack(">hh", table[p + 47 + 4 * i:p + 51 + 4 * i]) for i in range(vcount)]
         p += 47 + 4 * vcount
+        # Outline vertices use (a, b) with row = (a + oy)/upc, col = (b + ox)/upc
+        # (verified against the grid; differs from the path convention).
+        outline = [((a + origin_y) / upc, (b + origin_x) / upc) for a, b in verts]
         rooms.append(Room(
             room_id=rid, name=name or f"Room {rid}", order=order,
-            passes=misc[6] + 1, suction=misc[7] or 2, water=misc[8],
+            passes=misc[6] + 1, suction=misc[7] or 2, water=misc[8], outline=outline,
         ))
     return rooms
 
@@ -143,7 +149,7 @@ def parse_map(raw: bytes) -> VacuumMap:
         width=width, height=height, origin_x=h[4], origin_y=h[5],
         resolution=h[6] or 5, charger=(h[7] / 10, h[8] / 10), grid=grid,
     )
-    for room in _parse_rooms(data[width * height:]):
+    for room in _parse_rooms(data[width * height:], vmap.origin_x, vmap.origin_y, vmap.upc):
         vmap.rooms[room.room_id] = room
 
     tail = raw[24 + clen:]
@@ -161,6 +167,35 @@ def parse_path_file(raw: bytes) -> list[tuple[int, int]]:
     n = struct.unpack(">H", raw[7:9])[0]
     n = min(n, (len(raw) - 13) // 4)
     return [struct.unpack(">hh", raw[13 + 4 * i:17 + 4 * i]) for i in range(n)]
+
+
+MAX_PATH_STEP = 150  # robot units (75 cm): larger jumps start a new segment
+
+
+def path_segments(vmap: VacuumMap) -> list[list[tuple[float, float]]]:
+    """Split the path into drawable segments (cell coords), dropping garbage.
+
+    Path files sometimes carry trailing non-point data and segment breaks;
+    points outside the grid end a segment, big jumps start a new one.
+    """
+    segments: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] = []
+    prev = None
+    for x, y in vmap.path:
+        c, r = vmap.to_cell(x, y)
+        inside = 0 <= c < vmap.width and 0 <= r < vmap.height
+        if not inside or (prev and abs(x - prev[0]) + abs(y - prev[1]) > MAX_PATH_STEP):
+            if len(cur) > 1:
+                segments.append(cur)
+            cur = []
+        if inside:
+            cur.append((c, r))
+            prev = (x, y)
+        else:
+            prev = None
+    if len(cur) > 1:
+        segments.append(cur)
+    return segments
 
 
 def _font(size: int):
@@ -185,6 +220,7 @@ def render(
     scale: int = 4,
     robot: tuple[int, int] | None = None,
     highlight: set[int] | None = None,
+    no_go: list[dict] | None = None,
 ) -> tuple[bytes, dict]:
     """Render the map to PNG; returns (png, calibration/room metadata)."""
     W, H = vmap.width, vmap.height
@@ -213,10 +249,23 @@ def render(
             s[2] += 1
 
     # Last cleaning path.
-    if vmap.path:
-        pts = [vmap.to_cell(x, y) for x, y in vmap.path]
-        pts = [(c * scale + scale / 2, r * scale + scale / 2) for c, r in pts]
+    for seg in path_segments(vmap):
+        pts = [(c * scale + scale / 2, r * scale + scale / 2) for c, r in seg]
         draw.line(pts, fill=(255, 255, 255, 230), width=max(2, scale // 2), joint="curve")
+
+    # Restricted zones (drawn on a separate layer for transparency).
+    nogo_px: list[list[list[float]]] = []
+    if no_go:
+        layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        ld = ImageDraw.Draw(layer)
+        for z in no_go:
+            pts = [vmap.to_cell(x, y) for x, y in z.get("points", [])]
+            pts = [(c * scale, r * scale) for c, r in pts]
+            if len(pts) >= 3:
+                ld.polygon(pts, fill=(229, 57, 53, 70), outline=(229, 57, 53, 255), width=max(2, scale // 2))
+                nogo_px.append([list(p) for p in pts])
+        img.alpha_composite(layer)
+        draw = ImageDraw.Draw(img)
 
     font = _font(max(12, scale * 4))
     meta_rooms = {}
@@ -231,6 +280,7 @@ def render(
         meta_rooms[str(rid)] = {
             "name": name, "x": vmap.to_robot(col, row)[0], "y": vmap.to_robot(col, row)[1],
             "pixel_x": px, "pixel_y": py,
+            "outline": [[round(c * scale), round(r * scale)] for r, c in room.outline] if room else [],
         }
         bb = draw.textbbox((0, 0), name, font=font)
         tw, th, pad = bb[2] - bb[0], bb[3] - bb[1], 6
@@ -263,6 +313,8 @@ def render(
         for v in meta_rooms.values():
             v["pixel_x"] -= offset[0]
             v["pixel_y"] -= offset[1]
+            v["outline"] = [[x - offset[0], y - offset[1]] for x, y in v["outline"]]
+        nogo_px = [[[x - offset[0], y - offset[1]] for x, y in z] for z in nogo_px]
 
     def cal(col: float, row: float) -> dict:
         x, y = vmap.to_robot(col, row)
@@ -271,6 +323,9 @@ def render(
     meta = {
         "calibration_points": [cal(0, 0), cal(W, 0), cal(0, H)],
         "rooms": meta_rooms,
+        "image_size": [img.width, img.height],
+        "charger_px": [round(cx - offset[0]), round(cy - offset[1])],
+        "no_go_zones_px": [[[round(x), round(y)] for x, y in z] for z in nogo_px],
     }
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)

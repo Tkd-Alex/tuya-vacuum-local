@@ -41,10 +41,10 @@
         "state_attributes": {
           "fan_speed": {
             "state": {
-              "gentle": "Eco",
+              "quiet": "Eco",
               "normal": "Normale",
               "strong": "Alto",
-              "strong_plus": "Max"
+              "max": "Max"
             }
           }
         }
@@ -77,6 +77,15 @@
           "low": "Basso",
           "middle": "Media",
           "high": "Alto"
+        }
+      },
+      "cleaning_mode": {
+        "name": "Modalità pulizia",
+        "state": {
+          "auto": "Preferenze stanza",
+          "vacuum": "Aspira",
+          "mop": "Lava",
+          "vacuum_and_mop": "Aspira e lava"
         }
       }
     },

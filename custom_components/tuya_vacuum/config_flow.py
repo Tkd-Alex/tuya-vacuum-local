@@ -25,6 +25,28 @@ USER_SCHEMA = vol.Schema({
 })
 
 
+def _cloud_name(data: dict) -> str | None:
+    """Fetch the device name from Tuya Cloud (optional)."""
+    import hashlib, hmac, time
+    import requests
+    from .const import REGIONS
+    cid, secret = data.get(CONF_CLIENT_ID), data.get(CONF_CLIENT_SECRET)
+    if not cid or not secret:
+        return None
+    base = REGIONS.get(data.get(CONF_REGION, "eu"), REGIONS["eu"])
+
+    def sign(path: str, token: str = "") -> dict:
+        ts = str(int(time.time() * 1000))
+        s2s = "\n".join(["GET", hashlib.sha256(b"").hexdigest(), "", path])
+        sg = hmac.new(secret.encode(), (cid + token + ts + s2s).encode(), hashlib.sha256).hexdigest().upper()
+        return {"client_id": cid, "sign": sg, "t": ts, "sign_method": "HMAC-SHA256", "access_token": token}
+
+    p = "/v1.0/token?grant_type=1"
+    token = requests.get(base + p, headers=sign(p), timeout=10).json()["result"]["access_token"]
+    p = f"/v1.0/devices/{data[CONF_DEVICE_ID]}"
+    return requests.get(base + p, headers=sign(p, token), timeout=10).json().get("result", {}).get("name")
+
+
 def _probe(data: dict) -> bool:
     d = tinytuya.Device(data[CONF_DEVICE_ID], data[CONF_DEVICE_IP], data[CONF_DEVICE_KEY],
                         version=float(data[CONF_DEVICE_VERSION]))
@@ -46,7 +68,11 @@ class TuyaVacuumConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except Exception:  # noqa: BLE001
                 ok = False
             if ok:
-                return self.async_create_entry(title=f"Vacuum {user_input[CONF_DEVICE_IP]}", data=user_input)
+                try:
+                    name = await self.hass.async_add_executor_job(_cloud_name, user_input)
+                except Exception:  # noqa: BLE001
+                    name = None
+                return self.async_create_entry(title=name or "Robot vacuum", data=user_input)
             errors["base"] = "cannot_connect"
         return self.async_show_form(step_id="user", data_schema=USER_SCHEMA, errors=errors)
 

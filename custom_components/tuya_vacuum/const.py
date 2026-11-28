@@ -38,7 +38,12 @@ DP_TOTAL_AREA = "29"
 DP_TOTAL_COUNT = "30"
 DP_TOTAL_TIME = "31"
 
-SUCTION_OPTIONS = ["gentle", "normal", "strong", "strong_plus"]
+SUCTION_OPTIONS = ["gentle", "normal", "strong", "strong_plus"]  # DP9 values
+# HA fan_speed names, chosen so Matter bridges map them to Quiet/Auto/Max.
+FAN_SPEEDS = {"quiet": "gentle", "normal": "normal", "strong": "strong", "max": "strong_plus"}
+FAN_SPEED_FROM_DP = {v: k for k, v in FAN_SPEEDS.items()}
+# Cleaning modes (select). "auto" = use each room's stored preferences.
+CLEANING_MODES = ["auto", "vacuum", "mop", "vacuum_and_mop"]
 WATER_OPTIONS = ["closed", "low", "middle", "high"]
 
 STATUS_CLEANING = {

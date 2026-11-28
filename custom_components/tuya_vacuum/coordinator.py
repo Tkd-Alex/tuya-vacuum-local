@@ -6,8 +6,9 @@ import hashlib
 import hmac
 import logging
 import queue
+import socket
 import threading
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 import time
 from datetime import timedelta
 from typing import Any
@@ -38,10 +39,13 @@ STORE_VERSION = 1
 class LocalLink(threading.Thread):
     """Persistent local connection that streams DP updates (push)."""
 
-    def __init__(self, cfg: dict, on_dps) -> None:
+    def __init__(self, cfg: dict, on_dps, on_reconfigured=None, cloud_key=None) -> None:
         super().__init__(name=f"tuya_vacuum_{cfg[CONF_DEVICE_ID][-6:]}", daemon=True)
-        self._cfg = cfg
+        self._cfg = dict(cfg)
         self._on_dps = on_dps
+        self._on_reconfigured = on_reconfigured
+        self._cloud_key = cloud_key
+        self._last_discovery = 0.0
         self._stop = threading.Event()
         self._queue: queue.Queue[tuple[dict, Future]] = queue.Queue()
         self.connected = False
@@ -57,8 +61,83 @@ class LocalLink(threading.Thread):
     def stop(self) -> None:
         self._stop.set()
 
+    # ── recovery: new IP (DHCP) or new local key (re-pairing) ─────
+
+    def _probe(self, ip: str, key: str) -> bool:
+        d = tinytuya.Device(self._cfg[CONF_DEVICE_ID], ip, key,
+                            version=float(self._cfg.get(CONF_DEVICE_VERSION, 3.3)))
+        d.set_socketTimeout(3)
+        try:
+            st = d.status()
+            return bool(st and "dps" in st)
+        except Exception:  # noqa: BLE001
+            return False
+        finally:
+            d.close()
+
+    def _scan_subnet(self, key: str) -> str | None:
+        """Find hosts with TCP 6668 open in the old IP's /24, then verify with the key."""
+        base = ".".join(self._cfg[CONF_DEVICE_IP].split(".")[:3])
+        open_hosts: list[str] = []
+
+        def check(i: int) -> None:
+            ip = f"{base}.{i}"
+            try:
+                with socket.create_connection((ip, 6668), timeout=0.5):
+                    open_hosts.append(ip)
+            except OSError:
+                pass
+
+        with ThreadPoolExecutor(max_workers=64) as pool:
+            list(pool.map(check, range(1, 255)))
+        for ip in open_hosts:
+            if self._probe(ip, key):
+                return ip
+        return None
+
+    def _recover(self) -> None:
+        if time.monotonic() - self._last_discovery < 600:
+            return
+        self._last_discovery = time.monotonic()
+        ip, key = self._cfg[CONF_DEVICE_IP], self._cfg[CONF_DEVICE_KEY]
+        if self._cloud_key:
+            try:
+                new_key = self._cloud_key()
+                if new_key and new_key != key:
+                    _LOGGER.warning("Local key changed in Tuya Cloud, updating")
+                    key = new_key
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Cloud key lookup failed: %s", err)
+        if not self._probe(ip, key):
+            try:
+                with socket.create_connection((ip, 6668), timeout=2):
+                    port_open = True
+            except OSError:
+                port_open = False
+            if port_open and key == self._cfg[CONF_DEVICE_KEY]:
+                # Same IP answers on 6668: the robot is there but refuses us —
+                # almost always the 2-session limit (Tuya app, tuya-local, …).
+                _LOGGER.warning(
+                    "Robot at %s refuses the local session: it accepts only 2 local "
+                    "connections. Close other local clients (tuya-local, LocalTuya, scripts).", ip)
+                return
+            _LOGGER.warning("Robot not reachable at %s, searching the LAN", ip)
+            found = tinytuya.find_device(self._cfg[CONF_DEVICE_ID]).get("ip")
+            if not (found and self._probe(found, key)):
+                found = self._scan_subnet(key)
+            if not found:
+                _LOGGER.warning("Robot not found on the LAN")
+                return
+            ip = found
+        if (ip, key) != (self._cfg[CONF_DEVICE_IP], self._cfg[CONF_DEVICE_KEY]):
+            _LOGGER.warning("Robot reachable again at %s", ip)
+            self._cfg[CONF_DEVICE_IP], self._cfg[CONF_DEVICE_KEY] = ip, key
+            if self._on_reconfigured:
+                self._on_reconfigured(ip, key)
+
     def run(self) -> None:
         backoff = 2
+        failures = 0
         while not self._stop.is_set():
             dev = self._device()
             dev.set_socketPersistent(True)
@@ -68,6 +147,7 @@ class LocalLink(threading.Thread):
                     raise ConnectionError(f"bad status {status}")
                 self.connected = True
                 backoff = 2
+                failures = 0
                 self._on_dps(status["dps"], full=True)
                 dev.set_socketTimeout(1)
                 last_hb = time.monotonic()
@@ -86,6 +166,12 @@ class LocalLink(threading.Thread):
                     _LOGGER.warning("Local connection lost: %s", err)
                 self.connected = False
                 self._on_dps({}, offline=True)
+                failures += 1
+                if failures >= 3:
+                    try:
+                        self._recover()
+                    except Exception as rec_err:  # noqa: BLE001
+                        _LOGGER.debug("Recovery failed: %s", rec_err)
             finally:
                 try:
                     dev.close()
@@ -133,14 +219,18 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.map_file_id: str | None = None
         self.rooms: dict[int, dict] = {}
         self.last_selection: list[protocol.RoomJob] = []
+        self.no_go_zones: list[dict] = []
+        self.cleaning_mode: str = "auto"
         self.robot_position: tuple[int, int] | None = None
         self._store = Store(hass, STORE_VERSION, f"{DOMAIN}.{entry.entry_id}")
         self._token: tuple[str, float] | None = None
-        self._link = LocalLink(self.cfg, self._on_dps_thread)
+        self._link = LocalLink(self.cfg, self._on_dps_thread, self._on_reconfigured_thread,
+                               self._cloud_local_key if self.has_cloud else None)
         self._unsubs: list = []
         self._prev_status: str | None = None
         self._map_lock = threading.Lock()
         self.room_listeners: list = []
+        self._skip_reload = False
 
     # ── lifecycle ────────────────────────────────────────────────
 
@@ -151,6 +241,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_start(self) -> None:
         stored = await self._store.async_load() or {}
         self.rooms = {int(k): v for k, v in stored.get("rooms", {}).items()}
+        self.no_go_zones = stored.get("no_go_zones", [])
         self._link.start()
         if self.has_cloud:
             self._unsubs.append(async_track_time_interval(
@@ -167,6 +258,21 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self.dps
 
     # ── local push ───────────────────────────────────────────────
+
+    def _cloud_local_key(self) -> str | None:
+        return (self._cloud_get(f"/v1.0/devices/{self.device_id}").get("result") or {}).get("local_key")
+
+    def _on_reconfigured_thread(self, ip: str, key: str) -> None:
+        def _update() -> None:
+            entry = self.config_entry
+            self.cfg[CONF_DEVICE_IP], self.cfg[CONF_DEVICE_KEY] = ip, key
+            data = {**entry.data, CONF_DEVICE_IP: ip, CONF_DEVICE_KEY: key}
+            options = {**entry.options}
+            if CONF_DEVICE_IP in options:
+                options[CONF_DEVICE_IP] = ip
+            self._skip_reload = True
+            self.hass.config_entries.async_update_entry(entry, data=data, options=options)
+        self.hass.loop.call_soon_threadsafe(_update)
 
     def _on_dps_thread(self, dps: dict, full: bool = False, offline: bool = False) -> None:
         self.hass.loop.call_soon_threadsafe(self._on_dps, dps, full, offline)
@@ -189,6 +295,12 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 for cmd, payload in protocol.iter_frames(base64.b64decode(raw)):
                     if cmd == protocol.CMD_ROOM_CLEAN_REPORT:
                         self.last_selection = protocol.parse_room_selection(payload)
+                    elif cmd == protocol.CMD_NOGO_REPORT:
+                        zones = protocol.parse_nogo_zones(payload)
+                        zones = [{"type": z["type"], "points": [list(p) for p in z["points"]]} for z in zones]
+                        if zones != self.no_go_zones:
+                            self.no_go_zones = zones
+                            self.hass.async_create_task(self._async_zones_changed())
             except Exception:  # noqa: BLE001
                 _LOGGER.debug("Unparsable DP15 %s", raw)
         status = self.dps.get(DP_STATUS)
@@ -317,7 +429,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.robot_position = vmap.path[-1]
         elif self.status in STATUS_DOCKED:
             self.robot_position = None
-        png, meta = render(vmap, robot=self.robot_position)
+        png, meta = render(vmap, robot=self.robot_position, no_go=self.no_go_zones)
         self.vmap, self.map_image, self.map_meta = vmap, png, meta
         self.map_file_id = file_id
         self.map_updated = time.time()
@@ -349,10 +461,27 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         if new_rooms and new_rooms != self.rooms:
             self.rooms = new_rooms
-            await self._store.async_save({"rooms": {str(k): v for k, v in new_rooms.items()}})
+            await self._async_save()
             for listener in list(self.room_listeners):
                 listener()
         self.async_set_updated_data(self.dps)
+
+    async def _async_save(self) -> None:
+        await self._store.async_save({
+            "rooms": {str(k): v for k, v in self.rooms.items()},
+            "no_go_zones": self.no_go_zones,
+        })
+
+    async def _async_zones_changed(self) -> None:
+        _LOGGER.info("Restricted zones updated: %d zone(s)", len(self.no_go_zones))
+        await self._async_save()
+        if self.vmap:
+            vmap = self.vmap
+            png, meta = await self.hass.async_add_executor_job(
+                lambda: render(vmap, robot=self.robot_position, no_go=self.no_go_zones))
+            self.map_image, self.map_meta = png, meta
+            self.map_updated = time.time()
+            self.async_set_updated_data(self.dps)
 
     async def _async_periodic_map(self, _now) -> None:
         if self.is_cleaning or time.time() - self.map_updated > MAP_REFRESH_IDLE:

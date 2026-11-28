@@ -18,7 +18,7 @@ from . import TuyaVacuumConfigEntry, protocol
 from .const import (
     DP_FAULT, DP_MODE, DP_PAUSE, DP_POWER_GO, DP_SEEK, DP_SUCTION, DP_WATER,
     STATUS_CLEANING, STATUS_DOCKED, STATUS_ERROR, STATUS_PAUSED, STATUS_RETURNING,
-    SUCTION_OPTIONS,
+    FAN_SPEED_FROM_DP, FAN_SPEEDS,
 )
 from .entity import TuyaVacuumEntity
 
@@ -95,7 +95,7 @@ def _parse_param_list(value: Any, n: int, mapping: dict[str, int], default: list
 class TuyaVacuum(TuyaVacuumEntity, StateVacuumEntity):
     _attr_name = None
     _attr_supported_features = FEATURES
-    _attr_fan_speed_list = SUCTION_OPTIONS
+    _attr_fan_speed_list = list(FAN_SPEEDS)
     _attr_translation_key = "vacuum"
 
     def __init__(self, coordinator) -> None:
@@ -142,7 +142,7 @@ class TuyaVacuum(TuyaVacuumEntity, StateVacuumEntity):
 
     @property
     def fan_speed(self) -> str | None:
-        return self.coordinator.dps.get(DP_SUCTION)
+        return FAN_SPEED_FROM_DP.get(self.coordinator.dps.get(DP_SUCTION))
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -150,6 +150,7 @@ class TuyaVacuum(TuyaVacuumEntity, StateVacuumEntity):
         return {
             "status": c.status,
             "water_level": c.dps.get(DP_WATER),
+            "cleaning_mode": c.cleaning_mode,
             "fault_code": c.dps.get(DP_FAULT),
             "rooms": {str(k): v.get("name") for k, v in sorted(c.rooms.items())},
             "selected_rooms": [
@@ -194,9 +195,10 @@ class TuyaVacuum(TuyaVacuumEntity, StateVacuumEntity):
         await self.coordinator.async_send({DP_SEEK: True})
 
     async def async_set_fan_speed(self, fan_speed: str, **kwargs: Any) -> None:
-        if fan_speed not in SUCTION_OPTIONS:
-            raise ServiceValidationError(f"fan_speed must be one of {SUCTION_OPTIONS}")
-        await self.coordinator.async_send({DP_SUCTION: fan_speed})
+        dp = FAN_SPEEDS.get(fan_speed, fan_speed if fan_speed in FAN_SPEED_FROM_DP else None)
+        if dp is None:
+            raise ServiceValidationError(f"fan_speed must be one of {list(FAN_SPEEDS)}")
+        await self.coordinator.async_send({DP_SUCTION: dp})
 
     # ── room / zone cleaning ─────────────────────────────────────
 
@@ -217,6 +219,16 @@ class TuyaVacuum(TuyaVacuumEntity, StateVacuumEntity):
         passes = _parse_param_list(opts.get("passes"), n, {}, [j.passes for j in jobs])
         for i, j in enumerate(jobs):
             j.suction, j.water, j.passes = suction[i], water[i], passes[i]
+        # Cleaning-mode select (used by voice assistants / Matter) overrides
+        # the room preferences unless explicit values were given.
+        mode = c.cleaning_mode
+        for j in jobs:
+            if mode == "vacuum" and opts.get("water") is None:
+                j.water = 0
+            elif mode in ("mop", "vacuum_and_mop") and opts.get("water") is None and j.water == 0:
+                j.water = 2
+            if mode == "mop" and opts.get("suction") is None:
+                j.suction = 1
         _LOGGER.info("Room clean: %s", jobs)
         await c.async_send_frame(protocol.build_room_clean(jobs))
 

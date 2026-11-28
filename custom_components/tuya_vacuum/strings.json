@@ -41,10 +41,10 @@
         "state_attributes": {
           "fan_speed": {
             "state": {
-              "gentle": "Gentle",
+              "quiet": "Quiet",
               "normal": "Normal",
               "strong": "Strong",
-              "strong_plus": "Max"
+              "max": "Max"
             }
           }
         }
@@ -77,6 +77,15 @@
           "low": "Low",
           "middle": "Medium",
           "high": "High"
+        }
+      },
+      "cleaning_mode": {
+        "name": "Cleaning mode",
+        "state": {
+          "auto": "Room preferences",
+          "vacuum": "Vacuum",
+          "mop": "Mop",
+          "vacuum_and_mop": "Vacuum and mop"
         }
       }
     },

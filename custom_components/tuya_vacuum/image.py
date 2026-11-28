@@ -20,6 +20,8 @@ async def async_setup_entry(
 class MapImage(TuyaVacuumEntity, ImageEntity):
     _attr_translation_key = "map"
     _attr_content_type = "image/png"
+    _unrecorded_attributes = frozenset(
+        {"calibration_points", "rooms", "image_size", "charger_px", "vacuum_position"})
 
     def __init__(self, coordinator) -> None:
         TuyaVacuumEntity.__init__(self, coordinator, "map")

@@ -1,0 +1,433 @@
+/* Tuya Vacuum Local — Lovelace card + sidebar panel.
+ *
+ *   type: custom:tuya-vacuum-card
+ *   entity: vacuum.xxx          # required
+ *   map_entity: image.xxx_map   # optional, auto-detected from the device
+ *   title: Orsetto              # optional
+ *   show_map: true              # optional
+ */
+
+const VERSION = "2.1.0";
+
+const I18N = {
+  it: {
+    status: {
+      charging: "In carica", charge_done: "Carico", standby: "In attesa", sleep: "Riposo",
+      smart: "Pulizia", cleaning: "Pulizia", select_room: "Pulizia stanze", selectroom: "Pulizia stanze",
+      zone_clean: "Pulizia zona", part_clean: "Pulizia parziale", repositing: "Mi localizzo…",
+      goto_charge: "Torno alla base", paused: "In pausa", fault: "Errore",
+      goto_pos: "In movimento", amicro_collect_dust: "Svuotamento", unavailable: "Non disponibile",
+    },
+    whole_home: "Tutta la casa", rooms_selected: (n) => `${n} ${n === 1 ? "stanza" : "stanze"}`,
+    start: "Avvia", pause: "Pausa", resume: "Riprendi", dock: "Base", locate: "Trova", stop: "Stop",
+    mode: "Modalità", vacuum: "Aspira", mop: "Lava", both: "Aspira + lava",
+    suction: "Aspirazione", water: "Acqua", passes: "Passate",
+    suction_opts: { gentle: "Eco", normal: "Normale", strong: "Alto", max: "Max" },
+    water_opts: { low: "Basso", medium: "Medio", high: "Alto" },
+    clear: "Deseleziona", no_map: "Mappa non ancora disponibile", area: "m²", minutes: "min",
+    tap_hint: "Tocca le stanze sulla mappa per sceglierle (l'ordine conta)",
+    custom: "Usa preferenze stanza",
+  },
+  en: {
+    status: {
+      charging: "Charging", charge_done: "Charged", standby: "Idle", sleep: "Sleeping",
+      smart: "Cleaning", cleaning: "Cleaning", select_room: "Cleaning rooms", selectroom: "Cleaning rooms",
+      zone_clean: "Zone cleaning", part_clean: "Partial cleaning", repositing: "Locating…",
+      goto_charge: "Returning", paused: "Paused", fault: "Error",
+      goto_pos: "Moving", amicro_collect_dust: "Emptying", unavailable: "Unavailable",
+    },
+    whole_home: "Whole home", rooms_selected: (n) => `${n} room${n === 1 ? "" : "s"}`,
+    start: "Start", pause: "Pause", resume: "Resume", dock: "Dock", locate: "Locate", stop: "Stop",
+    mode: "Mode", vacuum: "Vacuum", mop: "Mop", both: "Vacuum + mop",
+    suction: "Suction", water: "Water", passes: "Passes",
+    suction_opts: { gentle: "Eco", normal: "Normal", strong: "High", max: "Max" },
+    water_opts: { low: "Low", medium: "Medium", high: "High" },
+    clear: "Clear", no_map: "Map not available yet", area: "m²", minutes: "min",
+    tap_hint: "Tap rooms on the map to select them (order matters)",
+    custom: "Use room preferences",
+  },
+};
+
+const ROOM_COLORS = ["#7aa7f5", "#f2a37e", "#8fcf74", "#e98fc7", "#a98ff0", "#f5c95b", "#5fc9c4", "#e07f7f"];
+
+const ICONS = {
+  play: "M8,5.14V19.14L19,12.14L8,5.14Z",
+  pause: "M14,19H18V5H14M6,19H10V5H6V19Z",
+  home: "M10,20V14H14V20H19V12H22L12,3L2,12H5V20H10Z",
+  locate: "M12,8A4,4 0 0,1 16,12A4,4 0 0,1 12,16A4,4 0 0,1 8,12A4,4 0 0,1 12,8M3.05,13H1V11H3.05C3.5,6.83 6.83,3.5 11,3.05V1H13V3.05C17.17,3.5 20.5,6.83 20.95,11H23V13H20.95C20.5,17.17 17.17,20.5 13,20.95V23H11V20.95C6.83,20.5 3.5,17.17 3.05,13M12,5A7,7 0 0,0 5,12A7,7 0 0,0 12,19A7,7 0 0,0 19,12A7,7 0 0,0 12,5Z",
+  stop: "M18,18H6V6H18V18Z",
+  battery: "M16,20H8V6H16M16.67,4H15V2H9V4H7.33A1.33,1.33 0 0,0 6,5.33V20.67C6,21.4 6.6,22 7.33,22H16.67A1.33,1.33 0 0,0 18,20.67V5.33C18,4.6 17.4,4 16.67,4Z",
+  bolt: "M11,15H6L13,1V9H18L11,23V15Z",
+  close: "M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z",
+};
+
+const icon = (name, size = 22) =>
+  `<svg viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true"><path fill="currentColor" d="${ICONS[name]}"/></svg>`;
+
+const CLEANING = new Set(["smart", "cleaning", "select_room", "selectroom", "zone_clean", "part_clean", "goto_pos", "repositing"]);
+
+class TuyaVacuumCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._selected = [];
+    this._mode = "vacuum";
+    this._suction = "normal";
+    this._water = "medium";
+    this._passes = 1;
+    this._usePrefs = true;
+    this._busy = null;
+    this._built = false;
+  }
+
+  static getStubConfig(hass) {
+    const ent = Object.keys(hass.states).find(
+      (e) => e.startsWith("vacuum.") && hass.entities?.[e]?.platform === "tuya_vacuum");
+    return { entity: ent || "vacuum.robot" };
+  }
+
+  setConfig(config) {
+    if (!config || !config.entity) throw new Error("entity is required");
+    this._config = { show_map: true, ...config };
+    this._built = false;
+  }
+
+  getCardSize() { return this._config?.show_map === false ? 4 : 9; }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (!this._config) return;
+    if (!this._built) this._build();
+    this._update();
+  }
+
+  get t() {
+    const lang = (this._hass?.locale?.language || this._hass?.language || "en").slice(0, 2);
+    return I18N[lang] || I18N.en;
+  }
+
+  get _mapEntityId() {
+    if (this._config.map_entity) return this._config.map_entity;
+    const ents = this._hass.entities || {};
+    const dev = ents[this._config.entity]?.device_id;
+    return Object.keys(ents).find((e) => e.startsWith("image.") && dev && ents[e].device_id === dev);
+  }
+
+  _build() {
+    this._built = true;
+    this.shadowRoot.innerHTML = `
+      <style>${STYLE}</style>
+      <ha-card>
+        <div class="head">
+          <div class="title">
+            <div class="name"></div>
+            <div class="status"><span class="dot"></span><span class="status-text"></span></div>
+          </div>
+          <div class="stats">
+            <span class="stat area"></span>
+            <span class="stat battery"></span>
+          </div>
+        </div>
+        <div class="map-wrap">
+          <div class="map">
+            <img alt="" draggable="false">
+            <svg class="overlay" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
+          <div class="no-map"></div>
+        </div>
+        <div class="rooms"></div>
+        <div class="hint"></div>
+        <div class="options">
+          <div class="seg mode"></div>
+          <div class="row suction-row"><span class="label"></span><div class="seg suction"></div></div>
+          <div class="row water-row"><span class="label"></span><div class="seg water"></div></div>
+          <div class="row passes-row"><span class="label"></span><div class="seg passes"></div></div>
+          <label class="prefs"><input type="checkbox"><span></span></label>
+        </div>
+        <div class="actions">
+          <button class="act secondary dock">${icon("home")}<span></span></button>
+          <button class="act primary main">${icon("play", 26)}<span></span></button>
+          <button class="act secondary locate">${icon("locate")}<span></span></button>
+        </div>
+      </ha-card>`;
+    const $ = (s) => this.shadowRoot.querySelector(s);
+    this.$ = $;
+    $(".main").addEventListener("click", () => this._onMain());
+    $(".dock").addEventListener("click", () => this._call("vacuum", "return_to_base"));
+    $(".locate").addEventListener("click", () => this._call("vacuum", "locate"));
+    $(".prefs input").addEventListener("change", (e) => { this._usePrefs = e.target.checked; this._renderOptions(); });
+    $(".overlay").addEventListener("click", (e) => {
+      const g = e.target.closest("[data-room]");
+      if (g) this._toggle(g.dataset.room);
+    });
+    $(".rooms").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-room]");
+      if (b) this._toggle(b.dataset.room);
+      if (e.target.closest(".clear")) { this._selected = []; this._update(); }
+    });
+  }
+
+  _toggle(id) {
+    const i = this._selected.indexOf(id);
+    if (i >= 0) this._selected.splice(i, 1); else this._selected.push(id);
+    this._update();
+  }
+
+  async _call(domain, service, data = {}, withEntity = true) {
+    try {
+      await this._hass.callService(domain, service, withEntity ? { entity_id: this._config.entity, ...data } : data);
+    } catch (err) {
+      this._toast(err.message || String(err));
+    }
+  }
+
+  _toast(message) {
+    this.dispatchEvent(new CustomEvent("hass-notification", { detail: { message }, bubbles: true, composed: true }));
+  }
+
+  async _onMain() {
+    const st = this._hass.states[this._config.entity];
+    const status = st?.attributes?.status;
+    if (CLEANING.has(status)) return this._call("vacuum", "pause");
+    if (status === "paused") return this._call("vacuum", "start");
+    if (!this._selected.length) {
+      // whole home with global settings
+      await this._applyGlobal();
+      return this._call("vacuum", "start");
+    }
+    const data = { rooms: this._selected.map((r) => this._roomName(r)) };
+    if (!this._usePrefs) {
+      data.passes = this._passes;
+      data.suction = this._mode === "mop" ? "gentle" : this._suction;
+      data.water = this._mode === "vacuum" ? "off" : this._water;
+    }
+    await this._call("tuya_vacuum", "clean_rooms", data);
+    this._selected = [];
+    this._update();
+  }
+
+  async _applyGlobal() {
+    if (this._usePrefs) return;
+    const ents = this._hass.entities || {};
+    const dev = ents[this._config.entity]?.device_id;
+    const find = (key) => Object.keys(ents).find((e) => e.startsWith("select.") && ents[e].device_id === dev
+      && ents[e].translation_key === key);
+    const suc = find("suction"), wat = find("water_level");
+    const sucMap = { gentle: "gentle", normal: "normal", strong: "strong", max: "strong_plus" };
+    const watMap = { off: "closed", low: "low", medium: "middle", high: "high" };
+    if (suc) await this._call("select", "select_option", { entity_id: suc, option: sucMap[this._mode === "mop" ? "gentle" : this._suction] }, false);
+    if (wat) await this._call("select", "select_option", { entity_id: wat, option: watMap[this._mode === "vacuum" ? "off" : this._water] }, false);
+  }
+
+  _rooms() {
+    const mapSt = this._hass.states[this._mapEntityId];
+    const vacRooms = this._hass.states[this._config.entity]?.attributes?.rooms || {};
+    const mapRooms = mapSt?.attributes?.rooms || {};
+    const ids = Object.keys(vacRooms).length ? Object.keys(vacRooms) : Object.keys(mapRooms);
+    return ids.map((id) => ({ id, name: vacRooms[id] || mapRooms[id]?.name || `#${id}`, ...mapRooms[id] }));
+  }
+
+  _roomName(id) { return this._rooms().find((r) => r.id === id)?.name ?? id; }
+
+  _update() {
+    const $ = this.$;
+    const t = this.t;
+    const st = this._hass.states[this._config.entity];
+    if (!st) { $(".name").textContent = `${this._config.entity} ?`; return; }
+    const a = st.attributes;
+    const status = st.state === "unavailable" ? "unavailable" : (a.status || st.state);
+    const cleaning = CLEANING.has(status);
+    const ents = this._hass.entities || {};
+    const dev = ents[this._config.entity]?.device_id;
+    const sensor = (key) => {
+      const id = Object.keys(ents).find((e) => e.startsWith("sensor.") && ents[e].device_id === dev && ents[e].translation_key === key);
+      const v = id ? this._hass.states[id]?.state : undefined;
+      return v === undefined || v === "unavailable" || v === "unknown" ? undefined : v;
+    };
+    const battery = sensor("battery");
+    const area = sensor("clean_area");
+    const mins = sensor("clean_time");
+
+    $(".name").textContent = this._config.title || a.friendly_name || "Robot";
+    $(".status-text").textContent = t.status[status] || status;
+    $(".dot").className = `dot ${cleaning ? "on" : status === "fault" ? "err" : ""}`;
+    $(".battery").innerHTML = battery !== undefined
+      ? `${icon(["charging", "charge_done"].includes(status) ? "bolt" : "battery", 16)}${battery}%` : "";
+    $(".area").textContent = cleaning && area !== undefined ? `${area} ${t.area} · ${mins ?? 0} ${t.minutes}` : "";
+
+    // map
+    const mapSt = this._hass.states[this._mapEntityId];
+    const showMap = this._config.show_map !== false;
+    $(".map-wrap").style.display = showMap ? "" : "none";
+    if (showMap) {
+      const img = $(".map img");
+      const pic = mapSt?.attributes?.entity_picture;
+      const okMap = pic && mapSt.state !== "unavailable";
+      $(".map").style.display = okMap ? "" : "none";
+      $(".no-map").textContent = okMap ? "" : t.no_map;
+      if (okMap && img.dataset.src !== pic + mapSt.state) {
+        img.dataset.src = pic + mapSt.state;
+        img.src = pic;
+      }
+      const size = mapSt?.attributes?.image_size;
+      if (okMap && size) this._renderOverlay(size);
+    }
+
+    // room chips
+    const rooms = this._rooms();
+    $(".rooms").innerHTML = rooms.map((r, i) => {
+      const idx = this._selected.indexOf(r.id);
+      const color = ROOM_COLORS[Number(r.id) % ROOM_COLORS.length] || ROOM_COLORS[i % ROOM_COLORS.length];
+      return `<button class="chip ${idx >= 0 ? "sel" : ""}" data-room="${r.id}" style="--c:${color}">
+        ${idx >= 0 ? `<b>${idx + 1}</b>` : ""}${escapeHtml(r.name)}</button>`;
+    }).join("") + (this._selected.length ? `<button class="chip clear">${icon("close", 14)}${t.clear}</button>` : "");
+    $(".hint").textContent = this._selected.length ? "" : t.tap_hint;
+
+    this._renderOptions();
+
+    // actions
+    const main = $(".main");
+    main.querySelector("svg path").setAttribute("d", ICONS[cleaning ? "pause" : "play"]);
+    main.querySelector("span").textContent = cleaning ? t.pause
+      : status === "paused" ? t.resume
+        : this._selected.length ? `${t.start} · ${t.rooms_selected(this._selected.length)}` : `${t.start} · ${t.whole_home}`;
+    $(".dock span").textContent = t.dock;
+    $(".locate span").textContent = t.locate;
+    this.shadowRoot.querySelectorAll(".act").forEach((b) => (b.disabled = st.state === "unavailable"));
+  }
+
+  _renderOverlay([w, h]) {
+    const svg = this.$(".overlay");
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    const rooms = this._rooms();
+    const anySel = this._selected.length > 0;
+    svg.innerHTML = rooms.filter((r) => r.outline?.length).map((r) => {
+      const idx = this._selected.indexOf(r.id);
+      const sel = idx >= 0;
+      const color = ROOM_COLORS[Number(r.id) % ROOM_COLORS.length];
+      const pts = r.outline.map((p) => p.join(",")).join(" ");
+      return `<g data-room="${r.id}" class="room ${sel ? "sel" : ""} ${anySel && !sel ? "dim" : ""}">
+        <polygon points="${pts}" style="--c:${color}"></polygon>
+        ${sel ? `<g class="badge" transform="translate(${r.pixel_x},${r.pixel_y - 34})">
+          <circle r="17"></circle><text dy="6">${idx + 1}</text></g>` : ""}
+      </g>`;
+    }).join("");
+  }
+
+  _renderOptions() {
+    const t = this.t, $ = this.$;
+    const seg = (el, items, cur, onPick) => {
+      el.innerHTML = items.map(([v, l]) => `<button data-v="${v}" class="${String(v) === String(cur) ? "on" : ""}">${l}</button>`).join("");
+      el.onclick = (e) => { const b = e.target.closest("button"); if (b) { onPick(b.dataset.v); this._renderOptions(); this._update(); } };
+    };
+    $(".prefs span").textContent = t.custom;
+    $(".prefs input").checked = this._usePrefs;
+    const custom = !this._usePrefs;
+    $(".options").classList.toggle("collapsed", !custom);
+    seg($(".mode"), [["vacuum", t.vacuum], ["both", t.both], ["mop", t.mop]], this._mode, (v) => (this._mode = v));
+    $(".suction-row .label").textContent = t.suction;
+    $(".water-row .label").textContent = t.water;
+    $(".passes-row .label").textContent = t.passes;
+    $(".suction-row").style.display = this._mode === "mop" ? "none" : "";
+    $(".water-row").style.display = this._mode === "vacuum" ? "none" : "";
+    $(".passes-row").style.display = this._selected.length ? "" : "none";
+    seg($(".suction"), Object.entries(t.suction_opts), this._suction, (v) => (this._suction = v));
+    seg($(".water"), Object.entries(t.water_opts), this._water, (v) => (this._water = v));
+    seg($(".passes"), [[1, "1×"], [2, "2×"], [3, "3×"]], this._passes, (v) => (this._passes = Number(v)));
+  }
+}
+
+const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+const STYLE = `
+  :host { display: block; }
+  ha-card { padding: 16px; display: flex; flex-direction: column; gap: 14px; overflow: hidden; }
+  .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .name { font-size: 1.25rem; font-weight: 600; color: var(--primary-text-color); line-height: 1.2; }
+  .status { display: flex; align-items: center; gap: 6px; margin-top: 4px; color: var(--secondary-text-color); font-size: .9rem; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--disabled-text-color, #9e9e9e); }
+  .dot.on { background: var(--success-color, #43a047); box-shadow: 0 0 0 4px color-mix(in srgb, var(--success-color, #43a047) 25%, transparent); }
+  .dot.err { background: var(--error-color, #db4437); }
+  .stats { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; color: var(--secondary-text-color); font-size: .9rem; white-space: nowrap; }
+  .stat { display: inline-flex; align-items: center; gap: 2px; }
+  .battery { color: var(--primary-text-color); font-weight: 500; }
+  .map-wrap { border-radius: 14px; background: var(--secondary-background-color, rgba(127,127,127,.08)); overflow: hidden; }
+  .map { position: relative; width: 100%; touch-action: manipulation; }
+  .map img { display: block; width: 100%; height: auto; max-height: 62vh; object-fit: contain; user-select: none; }
+  .overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .room { cursor: pointer; }
+  .room polygon { fill: var(--c); fill-opacity: 0; stroke: transparent; stroke-width: 4; transition: fill-opacity .15s, stroke .15s; }
+  .room:hover polygon { fill-opacity: .18; }
+  .room.sel polygon { fill-opacity: .35; stroke: var(--primary-color); stroke-width: 6; }
+  .room.dim polygon { fill: var(--card-background-color, #fff); fill-opacity: .45; }
+  .badge circle { fill: var(--primary-color); stroke: #fff; stroke-width: 3; }
+  .badge text { fill: var(--text-primary-color, #fff); font: 700 20px system-ui, sans-serif; text-anchor: middle; pointer-events: none; }
+  .no-map { padding: 32px 16px; text-align: center; color: var(--secondary-text-color); }
+  .no-map:empty { display: none; }
+  .rooms { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--divider-color, rgba(127,127,127,.3));
+    background: transparent; color: var(--primary-text-color); border-radius: 999px; padding: 7px 14px; font: inherit; font-size: .92rem; cursor: pointer; }
+  .chip::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--c); }
+  .chip.clear::before { display: none; }
+  .chip.sel { border-color: var(--primary-color); background: color-mix(in srgb, var(--primary-color) 14%, transparent); }
+  .chip b { background: var(--primary-color); color: var(--text-primary-color, #fff); border-radius: 50%; width: 20px; height: 20px;
+    display: inline-flex; align-items: center; justify-content: center; font-size: .78rem; }
+  .chip.clear { color: var(--secondary-text-color); }
+  .hint { font-size: .82rem; color: var(--secondary-text-color); margin-top: -6px; }
+  .hint:empty { display: none; }
+  .options { display: flex; flex-direction: column; gap: 10px; }
+  .options.collapsed > :not(.prefs) { display: none !important; }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .label { width: 92px; flex: none; font-size: .88rem; color: var(--secondary-text-color); }
+  .seg { display: flex; flex: 1; background: var(--secondary-background-color, rgba(127,127,127,.1)); border-radius: 10px; padding: 3px; gap: 3px; }
+  .seg button { flex: 1; border: 0; background: transparent; color: var(--primary-text-color); padding: 8px 6px; border-radius: 8px;
+    font: inherit; font-size: .88rem; cursor: pointer; white-space: nowrap; }
+  .seg button.on { background: var(--card-background-color, #fff); box-shadow: 0 1px 3px rgba(0,0,0,.18); font-weight: 600; color: var(--primary-color); }
+  .prefs { display: flex; align-items: center; gap: 8px; font-size: .88rem; color: var(--secondary-text-color); cursor: pointer; }
+  .prefs input { accent-color: var(--primary-color); width: 16px; height: 16px; }
+  .actions { display: grid; grid-template-columns: 1fr 2.2fr 1fr; gap: 10px; }
+  .act { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; border: 0; border-radius: 14px;
+    padding: 12px 8px; font: inherit; font-size: .85rem; cursor: pointer; min-height: 64px; }
+  .act.primary { background: var(--primary-color); color: var(--text-primary-color, #fff); font-weight: 600; flex-direction: row; gap: 8px; font-size: .95rem; }
+  .act.secondary { background: var(--secondary-background-color, rgba(127,127,127,.1)); color: var(--primary-text-color); }
+  .act:disabled { opacity: .45; cursor: default; }
+  .act:not(:disabled):active { transform: scale(.98); }
+  @media (max-width: 420px) { .label { width: 78px; } .seg button { font-size: .8rem; padding: 8px 2px; } }
+`;
+
+if (!customElements.get("tuya-vacuum-card")) customElements.define("tuya-vacuum-card", TuyaVacuumCard);
+
+/* Full-screen sidebar panel wrapping the card. */
+class TuyaVacuumPanel extends HTMLElement {
+  set hass(hass) {
+    this._hass = hass;
+    if (!this._card) {
+      this.innerHTML = `<style>
+        :host, tuya-vacuum-panel { display:block; min-height:100vh; background: var(--primary-background-color); }
+        .bar { display:flex; align-items:center; height:56px; padding:0 12px; gap:8px; color: var(--app-header-text-color, var(--primary-text-color));
+          background: var(--app-header-background-color, var(--primary-background-color)); }
+        .wrap { max-width: 720px; margin: 0 auto; padding: 12px; box-sizing: border-box; }
+      </style><div class="bar"><ha-menu-button></ha-menu-button><span style="font-size:20px">${this._panelTitle()}</span></div>
+      <div class="wrap"></div>`;
+      this._card = document.createElement("tuya-vacuum-card");
+      this._card.setConfig({ entity: this.panel?.config?.entity_id });
+      this.querySelector(".wrap").appendChild(this._card);
+    }
+    const mb = this.querySelector("ha-menu-button");
+    if (mb) { mb.hass = hass; mb.narrow = this.narrow; }
+    this._card.hass = hass;
+  }
+  _panelTitle() { return escapeHtml(this.panel?.title || "Vacuum"); }
+}
+if (!customElements.get("tuya-vacuum-panel")) customElements.define("tuya-vacuum-panel", TuyaVacuumPanel);
+
+window.customCards = window.customCards || [];
+if (!window.customCards.some((c) => c.type === "tuya-vacuum-card")) {
+  window.customCards.push({
+    type: "tuya-vacuum-card",
+    name: "Tuya Vacuum",
+    description: "Map with clickable rooms, cleaning modes and controls for Tuya Vacuum Local.",
+    preview: false,
+  });
+}
+console.info(`%c TUYA-VACUUM-CARD %c ${VERSION} `, "background:#2b6de8;color:#fff;border-radius:3px 0 0 3px", "background:#444;color:#fff;border-radius:0 3px 3px 0");

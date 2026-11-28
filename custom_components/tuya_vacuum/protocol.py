@@ -11,6 +11,7 @@ Commands sent by the app are EVEN, the robot answers/reports with cmd + 1:
     0x52 → 0x53   select rooms AND start room cleaning (one frame, no DP1)
     0x54 → 0x55   zone cleaning (starts immediately)
     0x56 → 0x57   go-to / spot cleaning (starts immediately)
+    0x38 → 0x39   restricted (no-go) zones
 
 Verified on a Philips HomeRun 3000 Aqua (XU3100, Tuya product wmxapn5hrbtuaw36).
 """
@@ -29,6 +30,8 @@ CMD_ZONE_REPORT = 0x55
 CMD_SPOT_CLEAN = 0x56
 CMD_SPOT_REPORT = 0x57
 CMD_RESUME = 0x4C
+CMD_NOGO = 0x38
+CMD_NOGO_REPORT = 0x39
 
 # Per-room suction / water as used inside the binary frames.
 SUCTION_CODES = {"gentle": 1, "normal": 2, "strong": 3, "max": 4}
@@ -162,3 +165,28 @@ def parse_room_selection(payload: bytes) -> list[RoomJob]:
             water=blk[7], carpet_boost=bool(blk[8] == 1),
         ))
     return jobs
+
+
+def parse_nogo_zones(payload: bytes) -> list[dict]:
+    """Parse a 0x39 report: ``01 <n> { <type> <n_pts> (x:i16 y:i16)×n_pts } × n``.
+
+    Points use the path convention (see map_decoder.VacuumMap.to_cell).
+    ``type`` 0 = no-go (observed); other values are kept as-is.
+    """
+    zones: list[dict] = []
+    if len(payload) < 2:
+        return zones
+    count, p = payload[1], 2
+    for _ in range(count):
+        if p + 2 > len(payload):
+            break
+        ztype, npts = payload[p], payload[p + 1]
+        p += 2
+        pts = []
+        for _ in range(npts):
+            if p + 4 > len(payload):
+                break
+            pts.append(struct.unpack(">hh", payload[p:p + 4]))
+            p += 4
+        zones.append({"type": ztype, "points": pts})
+    return zones

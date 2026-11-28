@@ -3,19 +3,226 @@
     "step": {
       "user": {
         "title": "Tuya Vacuum Local",
-        "description": "Connect your Tuya robot vacuum via LAN. Find credentials with tinytuya wizard.",
+        "description": "Local key and device id: use `python -m tinytuya wizard`. The Tuya Cloud API key is optional but needed for the map and room names.",
         "data": {
-          "device_id":      "Device ID",
-          "device_ip":      "Device IP Address",
-          "device_key":     "Local Key",
-          "device_version": "Protocol Version",
-          "tuya_client_id": "Tuya Client ID (optional, for map)",
-          "tuya_client_secret": "Tuya Client Secret (optional, for map)",
-          "tuya_region":    "Tuya Region"
+          "device_id": "Device ID",
+          "device_ip": "IP address",
+          "device_key": "Local key",
+          "device_version": "Protocol version",
+          "tuya_client_id": "Tuya Cloud Client ID",
+          "tuya_client_secret": "Tuya Cloud Client Secret",
+          "tuya_region": "Tuya Cloud region"
         }
       }
     },
-    "error": { "cannot_connect": "Cannot connect to device. Check IP and local key." },
-    "abort": { "already_configured": "Device already configured." }
+    "error": {
+      "cannot_connect": "Cannot reach the robot. Check IP and local key."
+    },
+    "abort": {
+      "already_configured": "Device already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Tuya Vacuum Local",
+        "data": {
+          "device_ip": "IP address",
+          "tuya_client_id": "Tuya Cloud Client ID",
+          "tuya_client_secret": "Tuya Cloud Client Secret",
+          "tuya_region": "Tuya Cloud region"
+        }
+      }
+    }
+  },
+  "entity": {
+    "vacuum": {
+      "vacuum": {
+        "state_attributes": {
+          "fan_speed": {
+            "state": {
+              "gentle": "Gentle",
+              "normal": "Normal",
+              "strong": "Strong",
+              "strong_plus": "Max"
+            }
+          }
+        }
+      }
+    },
+    "image": {
+      "map": {
+        "name": "Map"
+      }
+    },
+    "button": {
+      "clean_room": {
+        "name": "Clean {room}"
+      }
+    },
+    "select": {
+      "suction": {
+        "name": "Suction",
+        "state": {
+          "gentle": "Gentle",
+          "normal": "Normal",
+          "strong": "Strong",
+          "strong_plus": "Max"
+        }
+      },
+      "water_level": {
+        "name": "Mop water",
+        "state": {
+          "closed": "Off",
+          "low": "Low",
+          "middle": "Medium",
+          "high": "High"
+        }
+      }
+    },
+    "sensor": {
+      "battery": {
+        "name": "Battery"
+      },
+      "status": {
+        "name": "Status"
+      },
+      "clean_area": {
+        "name": "Cleaned area"
+      },
+      "clean_time": {
+        "name": "Cleaning time"
+      },
+      "fault": {
+        "name": "Fault code"
+      },
+      "total_area": {
+        "name": "Total cleaned area"
+      },
+      "total_count": {
+        "name": "Total cleanings"
+      },
+      "total_time": {
+        "name": "Total cleaning time"
+      },
+      "edge_brush": {
+        "name": "Side brush life"
+      },
+      "roll_brush": {
+        "name": "Main brush life"
+      },
+      "filter": {
+        "name": "Filter life"
+      },
+      "mop": {
+        "name": "Mop life"
+      }
+    }
+  },
+  "selector": {
+    "suction": {
+      "options": {
+        "gentle": "Gentle",
+        "normal": "Normal",
+        "strong": "Strong",
+        "max": "Max"
+      }
+    },
+    "water": {
+      "options": {
+        "off": "Off",
+        "low": "Low",
+        "medium": "Medium",
+        "high": "High"
+      }
+    }
+  },
+  "services": {
+    "clean_rooms": {
+      "name": "Clean rooms",
+      "description": "Clean the given rooms in order. Missing settings use each room's preference.",
+      "fields": {
+        "rooms": {
+          "name": "Rooms",
+          "description": "Room names (as in the app) or ids, in cleaning order."
+        },
+        "suction": {
+          "name": "Suction",
+          "description": "Defaults to the room preference stored in the robot."
+        },
+        "water": {
+          "name": "Mop water",
+          "description": "Defaults to the room preference."
+        },
+        "passes": {
+          "name": "Passes",
+          "description": "Number of passes (1-5)."
+        },
+        "carpet_boost": {
+          "name": "Carpet boost",
+          "description": "Boost suction on carpets."
+        }
+      }
+    },
+    "set_room_preferences": {
+      "name": "Set room preferences",
+      "description": "Store default suction/water/passes for rooms in the robot (like the app cleaning plan).",
+      "fields": {
+        "rooms": {
+          "name": "Rooms",
+          "description": "Room names (as in the app) or ids, in cleaning order."
+        },
+        "suction": {
+          "name": "Suction",
+          "description": "Defaults to the room preference stored in the robot."
+        },
+        "water": {
+          "name": "Mop water",
+          "description": "Defaults to the room preference."
+        },
+        "passes": {
+          "name": "Passes",
+          "description": "Number of passes (1-5)."
+        },
+        "carpet_boost": {
+          "name": "Carpet boost",
+          "description": "Boost suction on carpets."
+        }
+      }
+    },
+    "clean_zone": {
+      "name": "Clean zone",
+      "description": "Clean rectangles [x1,y1,x2,y2] or polygons in robot coordinates (1 unit = 5 mm).",
+      "fields": {
+        "suction": {
+          "name": "Suction",
+          "description": "Defaults to the room preference stored in the robot."
+        },
+        "water": {
+          "name": "Mop water",
+          "description": "Defaults to the room preference."
+        },
+        "passes": {
+          "name": "Passes",
+          "description": "Number of passes (1-5)."
+        },
+        "carpet_boost": {
+          "name": "Carpet boost",
+          "description": "Boost suction on carpets."
+        },
+        "zones": {
+          "name": "Zones",
+          "description": "List of zones."
+        }
+      }
+    },
+    "refresh_map": {
+      "name": "Refresh map",
+      "description": "Download the latest map from Tuya Cloud."
+    },
+    "get_rooms": {
+      "name": "Get rooms",
+      "description": "Return the rooms known on the map."
+    }
   }
 }

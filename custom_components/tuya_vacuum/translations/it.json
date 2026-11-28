@@ -3,19 +3,226 @@
     "step": {
       "user": {
         "title": "Tuya Vacuum Local",
-        "description": "Collega il tuo robot aspirapolvere Tuya via LAN. Trova le credenziali con il wizard di tinytuya.",
+        "description": "Local key e device id: usa `python -m tinytuya wizard`. Le credenziali Tuya Cloud sono opzionali ma servono per mappa e nomi delle stanze.",
         "data": {
-          "device_id":      "ID Dispositivo",
-          "device_ip":      "Indirizzo IP Dispositivo",
-          "device_key":     "Chiave Locale",
-          "device_version": "Versione Protocollo",
-          "tuya_client_id": "Tuya Client ID (opzionale, per la mappa)",
-          "tuya_client_secret": "Tuya Client Secret (opzionale, per la mappa)",
-          "tuya_region":    "Regione Tuya"
+          "device_id": "ID dispositivo",
+          "device_ip": "Indirizzo IP",
+          "device_key": "Local key",
+          "device_version": "Versione protocollo",
+          "tuya_client_id": "Tuya Cloud Client ID",
+          "tuya_client_secret": "Tuya Cloud Client Secret",
+          "tuya_region": "Regione Tuya Cloud"
         }
       }
     },
-    "error": { "cannot_connect": "Impossibile connettersi al dispositivo. Controlla IP e chiave locale." },
-    "abort": { "already_configured": "Dispositivo già configurato." }
+    "error": {
+      "cannot_connect": "Robot non raggiungibile. Controlla IP e local key."
+    },
+    "abort": {
+      "already_configured": "Dispositivo già configurato"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Tuya Vacuum Local",
+        "data": {
+          "device_ip": "Indirizzo IP",
+          "tuya_client_id": "Tuya Cloud Client ID",
+          "tuya_client_secret": "Tuya Cloud Client Secret",
+          "tuya_region": "Regione Tuya Cloud"
+        }
+      }
+    }
+  },
+  "entity": {
+    "vacuum": {
+      "vacuum": {
+        "state_attributes": {
+          "fan_speed": {
+            "state": {
+              "gentle": "Eco",
+              "normal": "Normale",
+              "strong": "Alto",
+              "strong_plus": "Max"
+            }
+          }
+        }
+      }
+    },
+    "image": {
+      "map": {
+        "name": "Mappa"
+      }
+    },
+    "button": {
+      "clean_room": {
+        "name": "Pulisci {room}"
+      }
+    },
+    "select": {
+      "suction": {
+        "name": "Aspirazione",
+        "state": {
+          "gentle": "Eco",
+          "normal": "Normale",
+          "strong": "Alto",
+          "strong_plus": "Max"
+        }
+      },
+      "water_level": {
+        "name": "Acqua panno",
+        "state": {
+          "closed": "Zero",
+          "low": "Basso",
+          "middle": "Media",
+          "high": "Alto"
+        }
+      }
+    },
+    "sensor": {
+      "battery": {
+        "name": "Batteria"
+      },
+      "status": {
+        "name": "Stato"
+      },
+      "clean_area": {
+        "name": "Area pulita"
+      },
+      "clean_time": {
+        "name": "Durata pulizia"
+      },
+      "fault": {
+        "name": "Codice errore"
+      },
+      "total_area": {
+        "name": "Area totale pulita"
+      },
+      "total_count": {
+        "name": "Pulizie totali"
+      },
+      "total_time": {
+        "name": "Tempo totale pulizia"
+      },
+      "edge_brush": {
+        "name": "Vita spazzola laterale"
+      },
+      "roll_brush": {
+        "name": "Vita spazzola principale"
+      },
+      "filter": {
+        "name": "Vita filtro"
+      },
+      "mop": {
+        "name": "Vita panno"
+      }
+    }
+  },
+  "selector": {
+    "suction": {
+      "options": {
+        "gentle": "Eco",
+        "normal": "Normale",
+        "strong": "Alto",
+        "max": "Max"
+      }
+    },
+    "water": {
+      "options": {
+        "off": "Zero",
+        "low": "Basso",
+        "medium": "Media",
+        "high": "Alto"
+      }
+    }
+  },
+  "services": {
+    "clean_rooms": {
+      "name": "Pulisci stanze",
+      "description": "Pulisce le stanze indicate nell'ordine dato. Le impostazioni mancanti usano la preferenza di ciascuna stanza.",
+      "fields": {
+        "rooms": {
+          "name": "Stanze",
+          "description": "Nomi delle stanze (come nell'app) o id, nell'ordine di pulizia."
+        },
+        "suction": {
+          "name": "Aspirazione",
+          "description": "Se omesso usa la preferenza della stanza salvata nel robot."
+        },
+        "water": {
+          "name": "Acqua panno",
+          "description": "Se omesso usa la preferenza della stanza."
+        },
+        "passes": {
+          "name": "Passate",
+          "description": "Numero di passate (1-5)."
+        },
+        "carpet_boost": {
+          "name": "Potenz. tappeti",
+          "description": "Aumenta l'aspirazione sui tappeti."
+        }
+      }
+    },
+    "set_room_preferences": {
+      "name": "Imposta preferenze stanza",
+      "description": "Salva nel robot aspirazione/acqua/passate predefinite per le stanze (come il Piano di pulizia dell'app).",
+      "fields": {
+        "rooms": {
+          "name": "Stanze",
+          "description": "Nomi delle stanze (come nell'app) o id, nell'ordine di pulizia."
+        },
+        "suction": {
+          "name": "Aspirazione",
+          "description": "Se omesso usa la preferenza della stanza salvata nel robot."
+        },
+        "water": {
+          "name": "Acqua panno",
+          "description": "Se omesso usa la preferenza della stanza."
+        },
+        "passes": {
+          "name": "Passate",
+          "description": "Numero di passate (1-5)."
+        },
+        "carpet_boost": {
+          "name": "Potenz. tappeti",
+          "description": "Aumenta l'aspirazione sui tappeti."
+        }
+      }
+    },
+    "clean_zone": {
+      "name": "Pulisci zona",
+      "description": "Pulisce rettangoli [x1,y1,x2,y2] o poligoni in coordinate robot (1 unità = 5 mm).",
+      "fields": {
+        "suction": {
+          "name": "Aspirazione",
+          "description": "Se omesso usa la preferenza della stanza salvata nel robot."
+        },
+        "water": {
+          "name": "Acqua panno",
+          "description": "Se omesso usa la preferenza della stanza."
+        },
+        "passes": {
+          "name": "Passate",
+          "description": "Numero di passate (1-5)."
+        },
+        "carpet_boost": {
+          "name": "Potenz. tappeti",
+          "description": "Aumenta l'aspirazione sui tappeti."
+        },
+        "zones": {
+          "name": "Zone",
+          "description": "Lista di zone."
+        }
+      }
+    },
+    "refresh_map": {
+      "name": "Aggiorna mappa",
+      "description": "Scarica l'ultima mappa da Tuya Cloud."
+    },
+    "get_rooms": {
+      "name": "Elenco stanze",
+      "description": "Restituisce le stanze presenti nella mappa."
+    }
   }
 }

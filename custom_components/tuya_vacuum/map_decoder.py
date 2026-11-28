@@ -1,231 +1,277 @@
-"""Pure-python LZ4 block decompressor and map renderer for Tuya Vacuum Local."""
+"""Decoder / renderer for Tuya laser-vacuum map files (``app_map``).
+
+File layout (all big endian)::
+
+    header (24 bytes, 12 × uint16)
+        [0] version  [1] map id   [2] width  [3] height
+        [4] origin x [5] origin y [6] resolution (cm per cell)
+        [7] charger x [8] charger y   (cell units × 10)
+        [9..10] uncompressed size (uint32)  [11] compressed size
+    LZ4 block  → width*height grid  +  room table
+    optional path section (13-byte header, uint16 count at [7:9], int16 x,y pairs)
+
+Grid cells: ``room_id << 2`` for rooms, 0xF4 floor without room, 0xF9 wall,
+0xFF unknown.  Robot coordinates (1 unit = 5 mm) map to cells as
+``col = (x + ox) / upc`` and ``row = (oy - y) / upc`` with ``upc = res * 2``.
+"""
 from __future__ import annotations
-import io, os, struct
+
+import io
+import os
+import struct
+from dataclasses import dataclass, field
+
 from PIL import Image, ImageDraw, ImageFont
 
-# ── Pure Python LZ4 Decompressor ──────────────────────────────────
+CELL_UNKNOWN = 0xFF
+CELL_FLOOR = 0xF4
+CELL_WALL = 0xF9
 
-def lz4_decompress(source: bytes, uncompressed_size: int) -> bytes:
-    """
-    Decompress LZ4 block data. 
-    Simplified version for Tuya vacuum maps.
-    """
-    src = io.BytesIO(source)
-    dst = bytearray()
-    
-    while True:
-        token_byte = src.read(1)
-        if not token_byte: break
-        token = token_byte[0]
-        
-        # Literal length
-        lit_len = token >> 4
-        if lit_len == 0xF:
-            while True:
-                b = src.read(1)[0]
-                lit_len += b
-                if b != 0xFF: break
-        
-        # Copy literals
-        dst.extend(src.read(lit_len))
-        
-        if len(dst) >= uncompressed_size: break
-        
-        # Match offset
-        offset_bytes = src.read(2)
-        if not offset_bytes: break
-        offset = struct.unpack("<H", offset_bytes)[0]
-        if offset == 0: break
-        
-        # Match length
-        match_len = (token & 0xF) + 4
-        if match_len == 0xF + 4:
-            while True:
-                b = src.read(1)[0]
-                match_len += b
-                if b != 0xFF: break
-        
-        # Copy match
-        pos = len(dst) - offset
-        for _ in range(match_len):
-            dst.append(dst[pos])
-            pos += 1
-            
-    return bytes(dst[:uncompressed_size])
-
-# ── Renderer ──────────────────────────────────────────────────────
-
-ROOM_CELLS  = [0x00, 0x04, 0x08, 0x0C, 0x10]
 ROOM_COLORS = [
-    (255, 210, 175), (200, 185, 240), (245, 185, 205),
-    (210, 185, 245), (170, 195, 240),
+    (171, 199, 247), (247, 190, 165), (190, 226, 170), (240, 186, 222),
+    (205, 186, 245), (250, 222, 150), (160, 222, 220), (236, 170, 170),
 ]
-CELL_TO_ROOM = {v: i for i, v in enumerate(ROOM_CELLS)}
 
-# Create a fast lookup table for all 256 possible cell values
-# We use RGBA for transparency support
-_COLOR_LUT = [(205, 200, 195, 255)] * 256
-for i in range(256):
-    # 0xFF is the background (outside apartment). Make it fully transparent.
-    if i == 0xFF: _COLOR_LUT[i] = (245, 245, 245, 0)
-    # 0xF4 is explored free space. Make it semi-transparent or theme-friendly if needed.
-    elif i == 0xF9: _COLOR_LUT[i] = (80,  80,  80, 255)
-    elif i == 0xF4: _COLOR_LUT[i] = (215, 222, 230, 255)
-    elif i in CELL_TO_ROOM: 
-        r, g, b = ROOM_COLORS[CELL_TO_ROOM[i]]
-        _COLOR_LUT[i] = (r, g, b, 255)
 
-def _colour(v):
-    return _COLOR_LUT[v] if v < 256 else (205, 200, 195, 255)
-
-def _shrink(v): return v - 65536 if v > 32767 else v
-
-def _font(size):
-    for p in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-    ]:
-        if os.path.exists(p):
-            try: return ImageFont.truetype(p, size)
-            except: pass
-    return ImageFont.load_default()
-
-def _room_names(data: bytes) -> dict:
-    rooms, i = {}, 0
-    while i < len(data):
-        if 4 <= data[i] <= 30 and i + data[i] < len(data):
-            n, nb = data[i], data[i+1:i+data[i]+1]
-            if all(32 <= b < 127 for b in nb):
-                rooms[len(rooms)] = nb.decode("ascii"); i += 1 + n; continue
+def lz4_block_decompress(src: bytes, size: int) -> bytes:
+    """Minimal LZ4 block decoder (no external dependency)."""
+    dst = bytearray()
+    i, n = 0, len(src)
+    while i < n:
+        token = src[i]
         i += 1
+        lit = token >> 4
+        if lit == 15:
+            while True:
+                b = src[i]
+                i += 1
+                lit += b
+                if b != 255:
+                    break
+        dst += src[i:i + lit]
+        i += lit
+        if i >= n or len(dst) >= size:
+            break
+        off = src[i] | (src[i + 1] << 8)
+        i += 2
+        mlen = (token & 0x0F) + 4
+        if mlen == 19:
+            while True:
+                b = src[i]
+                i += 1
+                mlen += b
+                if b != 255:
+                    break
+        start = len(dst) - off
+        if off >= mlen:
+            dst += dst[start:start + mlen]
+        else:
+            for k in range(mlen):
+                dst.append(dst[start + k])
+    return bytes(dst[:size])
+
+
+@dataclass
+class Room:
+    room_id: int
+    name: str
+    order: int
+    passes: int = 1
+    suction: int = 2
+    water: int = 0
+    center_px: tuple[int, int] | None = None  # in rendered image pixels
+    center: tuple[int, int] | None = None  # robot coordinates
+
+
+@dataclass
+class VacuumMap:
+    width: int
+    height: int
+    origin_x: int
+    origin_y: int
+    resolution: int
+    charger: tuple[float, float]  # cells
+    grid: bytes
+    rooms: dict[int, Room] = field(default_factory=dict)
+    path: list[tuple[int, int]] = field(default_factory=list)
+
+    @property
+    def upc(self) -> int:
+        """Robot units per cell."""
+        return self.resolution * 2
+
+    def to_cell(self, x: float, y: float) -> tuple[float, float]:
+        return (x + self.origin_x) / self.upc, (self.origin_y - y) / self.upc
+
+    def to_robot(self, col: float, row: float) -> tuple[int, int]:
+        return round(col * self.upc - self.origin_x), round(self.origin_y - row * self.upc)
+
+
+def _parse_rooms(table: bytes) -> list[Room]:
+    rooms: list[Room] = []
+    if len(table) < 2:
+        return rooms
+    count, p = table[1], 2
+    for _ in range(count):
+        if p + 47 > len(table):
+            break
+        rid, order = struct.unpack(">HH", table[p:p + 4])
+        misc = table[p + 4:p + 26]
+        nlen = table[p + 26]
+        name = table[p + 27:p + 27 + min(nlen, 19)].decode("utf-8", "replace")
+        vcount = table[p + 46]
+        p += 47 + 4 * vcount
+        rooms.append(Room(
+            room_id=rid, name=name or f"Room {rid}", order=order,
+            passes=misc[6] + 1, suction=misc[7] or 2, water=misc[8],
+        ))
     return rooms
 
-def _error_img(msg: str, W: int = 512, H: int = 512) -> bytes:
-    """Return a PNG with error message."""
-    img = Image.new("RGB", (W, H), (240, 200, 200))
-    draw = ImageDraw.Draw(img)
-    draw.text((W//2, H//2), f"Map Error:\n{msg}", fill=(150, 0, 0), anchor="mm")
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
 
-# Tuya vacuum coordinate system.
-# Standard A (older firmware): 1 metre = 100 units, upc = res
-# Standard B (newer firmware): 1 metre = 200 units, upc = res * 2
-# Change this constant if the scale bar or room clicks are off by factor 2.
-_UNITS_PER_CM = 2
+def parse_map(raw: bytes) -> VacuumMap:
+    if len(raw) < 24:
+        raise ValueError("map file too short")
+    h = struct.unpack(">12H", raw[:24])
+    width, height = h[2], h[3]
+    total = (h[9] << 16) | h[10]
+    clen = h[11]
+    if not width or not height or not clen:
+        raise ValueError(f"invalid map header {h}")
+    data = lz4_block_decompress(raw[24:24 + clen], total)
+    grid = data[:width * height]
+    vmap = VacuumMap(
+        width=width, height=height, origin_x=h[4], origin_y=h[5],
+        resolution=h[6] or 5, charger=(h[7] / 10, h[8] / 10), grid=grid,
+    )
+    for room in _parse_rooms(data[width * height:]):
+        vmap.rooms[room.room_id] = room
 
-def decode_and_render(layout_raw: bytes, path_raw: bytes | None = None,
-                      scale: int = 4,
-                      configured_rooms: dict | None = None) -> tuple[bytes, dict]:
-    """Decode LZ4 map binary and return (PNG bytes, map_data dict)."""
-    map_data = {"calibration_points": [], "rooms": {}}
+    tail = raw[24 + clen:]
+    if len(tail) >= 13:
+        n = struct.unpack(">H", tail[7:9])[0]
+        if 13 + 4 * n <= len(tail):
+            vmap.path = [struct.unpack(">hh", tail[13 + 4 * i:17 + 4 * i]) for i in range(n)]
+    return vmap
 
-    try:
-        if not layout_raw or len(layout_raw) < 24:
-            return _error_img("Invalid map data (too short)"), map_data
 
-        flds = [struct.unpack(">H", layout_raw[i:i+2])[0] for i in range(0, 24, 2)]
-        W, H   = flds[2], flds[3]
-        ox, oy = _shrink(flds[4]), _shrink(flds[5])
-        res    = flds[6]
-        total  = flds[10]
-        clen   = flds[11]
+def parse_path_file(raw: bytes) -> list[tuple[int, int]]:
+    """Parse a standalone ``robot_map`` / path file (same 13-byte header)."""
+    if len(raw) < 13:
+        return []
+    n = struct.unpack(">H", raw[7:9])[0]
+    n = min(n, (len(raw) - 13) // 4)
+    return [struct.unpack(">hh", raw[13 + 4 * i:17 + 4 * i]) for i in range(n)]
 
-        if W == 0 or H == 0 or clen == 0:
-            return _error_img(f"Invalid dimensions: {W}x{H}"), map_data
 
-        # Calculate calibration points for Xiaomi Map Card
-        upc = res * _UNITS_PER_CM
-
-        map_data["debug"] = {"W": W, "H": H, "ox": ox, "oy": oy, "res": res, "upc": upc}
-
-        map_data["calibration_points"] = [
-            {"map": {"x": 0,           "y": 0},           "vacuum": {"x": -ox,             "y": -oy}},
-            {"map": {"x": W * scale,   "y": 0},           "vacuum": {"x": (W * upc) - ox,  "y": -oy}},
-            {"map": {"x": 0,           "y": H * scale},   "vacuum": {"x": -ox,             "y": (H * upc) - oy}}
-        ]
-
-        # Decompress
-        try:
-            dec = lz4_decompress(layout_raw[24:24+clen], uncompressed_size=total)
-        except Exception as e:
-            return _error_img(f"Decompression failed: {e}"), map_data
-
-        grid         = dec[:W*H]
-        room_section = dec[W*H:]
-        room_names   = _room_names(room_section)
-
-        map_data["debug"]["raw_room_names"] = dict(room_names)
-        map_data["debug"]["configured_rooms"] = configured_rooms or {}
-
-        # Create image
-        img = Image.new("RGBA", (W, H))
-        pixels = [_colour(v) for v in grid]
-        img.putdata(pixels)
-
-        # Resize and draw
-        img  = img.resize((W*scale, H*scale), Image.NEAREST)
-        draw = ImageDraw.Draw(img)
-        font = _font(18)
-        fsm  = _font(13)
-
-        name_to_configured_id = {}
-        if configured_rooms:
-            for cfg_id, cfg_name in configured_rooms.items():
-                name_to_configured_id[cfg_name.strip().lower()] = cfg_id
-
-        # Room labels
-        for idx, name in room_names.items():
+def _font(size: int):
+    for p in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ):
+        if os.path.exists(p):
             try:
-                cv  = ROOM_CELLS[idx] if idx < len(ROOM_CELLS) else None
-                if cv is None: continue
-                pos = [(r,c) for r in range(H) for c in range(W) if grid[r*W+c]==cv]
-                if not pos: continue
-                rows=[p[0] for p in pos]; cols=[p[1] for p in pos]
-                cr,cc = sum(rows)//len(rows), sum(cols)//len(cols)
-                px,py = cc*scale+scale//2, cr*scale+scale//2
+                return ImageFont.truetype(p, size)
+            except OSError:
+                pass
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
-                # Expose room center in robot coordinates
-                cx_robot = (cc * upc) - ox
-                cy_robot = (cr * upc) - oy
 
-                matched_id = name_to_configured_id.get(name.strip().lower())
-                output_id = matched_id if matched_id is not None else str(idx)
+def render(
+    vmap: VacuumMap,
+    scale: int = 4,
+    robot: tuple[int, int] | None = None,
+    highlight: set[int] | None = None,
+) -> tuple[bytes, dict]:
+    """Render the map to PNG; returns (png, calibration/room metadata)."""
+    W, H = vmap.width, vmap.height
+    lut = [(0, 0, 0, 0)] * 256
+    lut[CELL_FLOOR] = (214, 220, 228, 255)
+    lut[CELL_WALL] = (70, 74, 82, 255)
+    for v in range(0xF0):
+        rid = v >> 2
+        lut[v] = (*ROOM_COLORS[rid % len(ROOM_COLORS)], 255)
+    for v in range(0xF0, 0x100):
+        if v not in (CELL_FLOOR, CELL_WALL):
+            lut[v] = (0, 0, 0, 0)
 
-                map_data["rooms"][output_id] = {
-                    "name": configured_rooms.get(output_id, name) if configured_rooms else name,
-                    "map_name": name,
-                    "x": cx_robot, 
-                    "y": cy_robot,
-                    "pixel_x": px,
-                    "pixel_y": py
-                }
+    img = Image.new("RGBA", (W, H))
+    img.putdata([lut[v] for v in vmap.grid])
+    img = img.resize((W * scale, H * scale), Image.NEAREST)
+    draw = ImageDraw.Draw(img)
 
-                bb = font.getbbox(name); tw,th,pad = bb[2]-bb[0],bb[3]-bb[1],8
-                draw.rounded_rectangle(
-                    [px-tw//2-pad,py-th//2-pad,px+tw//2+pad,py+th//2+pad],
-                    radius=8, fill=(255,255,255), outline=(100,100,100), width=1)
-                draw.text((px,py), name, fill=(40,40,40), font=font, anchor="mm")
-            except Exception: continue
+    # Room centroids from the grid.
+    sums: dict[int, list[int]] = {}
+    for idx, v in enumerate(vmap.grid):
+        if v < 0xF0:
+            s = sums.setdefault(v >> 2, [0, 0, 0])
+            s[0] += idx % W
+            s[1] += idx // W
+            s[2] += 1
 
-        # Dock
-        dc,dr = int(ox), int(oy)
-        if 0<=dc<W and 0<=dr<H:
-            dx,dy,R = dc*scale+scale//2, dr*scale+scale//2, 12
-            draw.ellipse([dx-R,dy-R,dx+R,dy+R], fill=(50,200,80), outline=(20,140,40), width=2)
-            draw.text((dx,dy), "⚡", fill=(255,255,255), font=fsm, anchor="mm")
+    # Last cleaning path.
+    if vmap.path:
+        pts = [vmap.to_cell(x, y) for x, y in vmap.path]
+        pts = [(c * scale + scale / 2, r * scale + scale / 2) for c, r in pts]
+        draw.line(pts, fill=(255, 255, 255, 230), width=max(2, scale // 2), joint="curve")
 
-        # Scale bar
-        bar = (100//res)*scale
-        bx,by = 20, H*scale-35
-        draw.rectangle([bx,by,bx+bar,by+5], fill=(80,80,80))
-        draw.text((bx+bar//2,by+14), "1 m", fill=(80,80,80), font=fsm, anchor="mm")
+    font = _font(max(12, scale * 4))
+    meta_rooms = {}
+    for rid, (sc, sr, cnt) in sums.items():
+        col, row = sc / cnt, sr / cnt
+        px, py = int(col * scale), int(row * scale)
+        room = vmap.rooms.get(rid)
+        name = room.name if room else f"Room {rid}"
+        if room:
+            room.center_px = (px, py)
+            room.center = vmap.to_robot(col, row)
+        meta_rooms[str(rid)] = {
+            "name": name, "x": vmap.to_robot(col, row)[0], "y": vmap.to_robot(col, row)[1],
+            "pixel_x": px, "pixel_y": py,
+        }
+        bb = draw.textbbox((0, 0), name, font=font)
+        tw, th, pad = bb[2] - bb[0], bb[3] - bb[1], 6
+        fill = (255, 255, 255, 235) if not highlight or rid in highlight else (255, 255, 255, 140)
+        draw.rounded_rectangle(
+            [px - tw / 2 - pad, py - th / 2 - pad, px + tw / 2 + pad, py + th / 2 + pad],
+            radius=8, fill=fill, outline=(90, 90, 90, 255), width=1,
+        )
+        draw.text((px, py), name, fill=(30, 30, 30, 255), font=font, anchor="mm")
 
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=True)
-        return buf.getvalue(), map_data
+    # Charger.
+    cx, cy = vmap.charger[0] * scale, vmap.charger[1] * scale
+    r = scale * 3
+    draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(46, 190, 90, 255), outline=(255, 255, 255, 255), width=2)
 
-    except Exception as e:
-        import traceback
-        return _error_img(f"Render error: {e}\n{traceback.format_exc()[:100]}"), map_data
+    # Robot.
+    if robot:
+        c, rr = vmap.to_cell(*robot)
+        rx, ry, r = c * scale, rr * scale, scale * 3
+        draw.ellipse([rx - r, ry - r, rx + r, ry + r], fill=(40, 110, 230, 255), outline=(255, 255, 255, 255), width=2)
+
+    # Crop to content (keep a margin) to avoid a huge empty canvas.
+    bbox = img.getbbox()
+    offset = (0, 0)
+    if bbox:
+        m = scale * 6
+        bbox = (max(0, bbox[0] - m), max(0, bbox[1] - m), min(img.width, bbox[2] + m), min(img.height, bbox[3] + m))
+        img = img.crop(bbox)
+        offset = (bbox[0], bbox[1])
+        for v in meta_rooms.values():
+            v["pixel_x"] -= offset[0]
+            v["pixel_y"] -= offset[1]
+
+    def cal(col: float, row: float) -> dict:
+        x, y = vmap.to_robot(col, row)
+        return {"map": {"x": col * scale - offset[0], "y": row * scale - offset[1]}, "vacuum": {"x": x, "y": y}}
+
+    meta = {
+        "calibration_points": [cal(0, 0), cal(W, 0), cal(0, H)],
+        "rooms": meta_rooms,
+    }
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue(), meta

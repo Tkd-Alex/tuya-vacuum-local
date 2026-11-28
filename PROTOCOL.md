@@ -1,11 +1,75 @@
 # Protocol Reference
 
-Complete reverse-engineering notes for the Tuya local protocol used by
-Philips HomeRun Series 3000/3100 (XU3100) and compatible OEM vacuums.
+Reverse-engineering notes for the Tuya local protocol used by Philips HomeRun
+3000/3100 Aqua (XU3100, Tuya product `wmxapn5hrbtuaw36`) and similar OEM robots.
 
-Sources: tinytuya local sniffing, Tuya cloud debug logs, Tuya developer docs.
+> **2026-11 rewrite.** Earlier versions of this file (and of the integration)
+> treated the robot's *reports* as commands. The rules below were verified by
+> capturing the app with a local listener and replaying frames on the robot.
+
+## Key rules (verified)
+
+1. **Commands are even, reports are odd** (`cmd + 1`). The robot echoes every
+   accepted command as the matching report on DP15.
+2. **Room cleaning is ONE DP15 frame: `0x52`.** It selects the rooms *and*
+   starts cleaning; the robot sets `DP4=selectroom`, `DP1=True` itself.
+   Do NOT send DP1 afterwards (it toggles pause). No wake/sync/0x27 needed.
+3. **Return to dock = `DP4 = "chargego"`.** `DP3` is rejected by this firmware.
+4. **Only 2 local TCP sessions are accepted.** Send commands on the same
+   persistent connection you listen on (tuya-local may hold the other one).
+5. `0x4D 01 3B 9A CA 03` is a robot report (reply to 0x4C), not a wake command.
+   The bundle `57/55/39/13/53` with empty payloads is the robot's status
+   snapshot (no zone, no spot, no room selection).
+
+| Command | Report | Meaning |
+|---|---|---|
+| `0x15` | `0x53` | query current room selection (exception to the even/odd rule) |
+| `0x4C` | `0x4D` | resume after fault / session query |
+| `0x50` | `0x51` | store per-room preferences ("Piano di pulizia") |
+| `0x52` | `0x53` | select rooms + start room cleaning |
+| `0x54` | `0x55` | zone cleaning (starts immediately) |
+| `0x56` | `0x57` | go-to / spot cleaning |
+
+### 0x52 — room clean (12-byte block per room, in cleaning order)
+
+```
+AA 00 LL 52 01 <n>  { <id> 05 00 02 00 <passes-1> <suction> <water> <carpet> 00 FF 01 } × n  <chk>
+```
+suction 1=eco 2=normal 3=high 4=max · water 0=off 1=low 2=medium 3=high ·
+carpet 0/1. In the 0x53 report `passes` is 1-based.
+
+### 0x50 — per-room preferences (10-byte block)
+
+```
+AA 00 LL 50 01 <n>  { <id> 05 00 <passes-1> <suction> <water> FF FF 01 <carpet> } × n  <chk>
+```
+
+### 0x54 — zone clean
+
+```
+AA 00 LL 54 01 <n_zones> { <n_pts> (<x:int16> <y:int16>)×n_pts 05 00 00 00 <passes-1> <suction> <water> FF 00 FF <carpet> } <chk>
+```
+
+## Map file (cloud `app_map`)
+
+24-byte header (12 × uint16 BE): version, map id, width, height, origin x,
+origin y, resolution (cm/cell), charger x, charger y (cells × 10),
+uncompressed size (uint32), compressed size. Then an LZ4 block containing the
+`width × height` grid (room cells = `room_id << 2`, 0xF4 floor, 0xF9 wall,
+0xFF unknown) followed by the room table:
+`01 <n>` then per room `id:u16 order:u16 misc[22] name_len:u8 name[19] n_vertices:u8 (x:i16 y:i16)×n`
+(`misc[6]=passes-1, misc[7]=suction, misc[8]=water`). After the LZ4 block an
+optional path section: 13-byte header (`count` at bytes 7..8) + `(x:i16, y:i16)` points.
+
+Robot coordinates: 1 unit = 5 mm; `col = (x + origin_x) / (res*2)`,
+`row = (origin_y - y) / (res*2)`.
+
+Live robot position / path during cleaning is **not** available locally or via
+the REST API (`realtime-map` is empty); the app receives it over Tuya P2P.
 
 ---
+
+# Legacy notes (pre-2026-11, partially wrong)
 
 ## Frame Format
 

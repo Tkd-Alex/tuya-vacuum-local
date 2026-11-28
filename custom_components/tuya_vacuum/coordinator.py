@@ -1,402 +1,359 @@
-"""Data coordinator for Tuya Vacuum Local."""
+"""Coordinator: local push connection + Tuya Cloud map fetching."""
 from __future__ import annotations
 
-import base64, hashlib, hmac, io, json, logging, struct, time
-import requests as req
+import base64
+import hashlib
+import hmac
+import logging
+import queue
+import threading
+from concurrent.futures import Future
+import time
 from datetime import timedelta
 from typing import Any
 
+import requests
 import tinytuya
 
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
+from . import protocol
 from .const import (
-    CONF_DEVICE_ID, CONF_DEVICE_IP, CONF_DEVICE_KEY, CONF_DEVICE_VERSION,
-    CONF_CLIENT_ID, CONF_CLIENT_SECRET, CONF_REGION,
-    DOMAIN, REGIONS, UPDATE_INTERVAL,
-    DP_BATTERY, DP_STATUS, DP_MODE, DP_SUCTION, DP_WATER,
-    DP_CLEAN_TIME, DP_CLEAN_AREA, DP_REQUEST, DP_COMMAND_TRANS, DP_FAULT,
-    DP_TOTAL_AREA, DP_TOTAL_COUNT, DP_TOTAL_TIME,
-    DP_EDGE_BRUSH, DP_ROLL_BRUSH, DP_FILTER, DP_DUST_CLOTH,
+    CONF_CLIENT_ID, CONF_CLIENT_SECRET, CONF_DEVICE_ID, CONF_DEVICE_IP,
+    CONF_DEVICE_KEY, CONF_DEVICE_VERSION, CONF_REGION, DOMAIN, DP_COMMAND,
+    DP_STATUS, MAP_REFRESH_CLEANING, MAP_REFRESH_IDLE, REGIONS,
+    STATUS_CLEANING, STATUS_DOCKED,
 )
+from .map_decoder import VacuumMap, parse_map, parse_path_file, render
 
 _LOGGER = logging.getLogger(__name__)
-
-try:
-    from PIL import Image, ImageDraw, ImageFont
-    HAS_PIL = True
-except ImportError:
-    HAS_PIL = False
+STORE_VERSION = 1
 
 
-class TuyaVacuumCoordinator(DataUpdateCoordinator):
-    """Manages communication with the vacuum robot."""
+class LocalLink(threading.Thread):
+    """Persistent local connection that streams DP updates (push)."""
 
-    def __init__(self, hass: HomeAssistant, config: dict) -> None:
-        super().__init__(
-            hass,
-            _LOGGER,
-            name=DOMAIN,
-            update_interval=timedelta(seconds=UPDATE_INTERVAL),
-        )
-        self._config       = config
-        self._map_image: bytes | None = None
-        self._token_cache  = {"token": None, "expiry": 0.0}
-        self._last_map_refresh = 0.0
-        self._last_status      = "unknown"
+    def __init__(self, cfg: dict, on_dps) -> None:
+        super().__init__(name=f"tuya_vacuum_{cfg[CONF_DEVICE_ID][-6:]}", daemon=True)
+        self._cfg = cfg
+        self._on_dps = on_dps
+        self._stop = threading.Event()
+        self._queue: queue.Queue[tuple[dict, Future]] = queue.Queue()
+        self.connected = False
 
-
-    # ── Cloud-based polling ───────────────────────────────────────
-
-    async def _async_update_data(self) -> dict[str, Any]:
-        """Manual update or event-driven update for the map. Status polling is disabled in Companion mode."""
-        await self._async_check_cloud_templates()
-        return {}
-
-    # ── Stateless & Persistent connections ────────────────────────
-
-    def _get_device(self, persistent: bool = False):
-        """Create a device instance."""
+    def _device(self) -> tinytuya.Device:
         d = tinytuya.Device(
-            self._config[CONF_DEVICE_ID],
-            self._config[CONF_DEVICE_IP],
-            self._config[CONF_DEVICE_KEY],
-            version=float(self._config.get(CONF_DEVICE_VERSION, 3.3)),
+            self._cfg[CONF_DEVICE_ID], self._cfg[CONF_DEVICE_IP], self._cfg[CONF_DEVICE_KEY],
+            version=float(self._cfg.get(CONF_DEVICE_VERSION, 3.3)),
         )
         d.set_socketTimeout(5)
-        d.set_socketPersistent(persistent)
         return d
 
-    def send_dp(self, dp: int, value: Any) -> None:
-        """Connect, send DP, and disconnect."""
-        d = self._get_device(persistent=False)
-        result = d.set_value(dp, value)
-        if result and result.get("Error"):
-            _LOGGER.warning("send_dp %s=%s error: %s", dp, value, result)
+    def stop(self) -> None:
+        self._stop.set()
 
-    def send_multiple(self, values: dict) -> None:
-        """Connect, send multiple DPs, and disconnect."""
-        d = self._get_device(persistent=False)
-        result = d.set_multiple_values(values)
-        if result and result.get("Error"):
-            _LOGGER.warning("send_multiple %s error: %s", values, result)
-
-    def send_sequence(self, sequence: list) -> None:
-        """Execute a sequence of DP commands over a single persistent connection."""
-        # Request TuyaLocal to temporarily release the socket
-        tuya_local_entity = self._config.get("tuya_local_entity")
-        if tuya_local_entity:
-            from homeassistant.helpers import entity_registry as er
-            import asyncio
-            registry = er.async_get(self.hass)
-            entry = registry.async_get(tuya_local_entity)
-            if entry and entry.config_entry_id:
+    def run(self) -> None:
+        backoff = 2
+        while not self._stop.is_set():
+            dev = self._device()
+            dev.set_socketPersistent(True)
+            try:
+                status = dev.status()
+                if not status or "dps" not in status:
+                    raise ConnectionError(f"bad status {status}")
+                self.connected = True
+                backoff = 2
+                self._on_dps(status["dps"], full=True)
+                dev.set_socketTimeout(1)
+                last_hb = time.monotonic()
+                while not self._stop.is_set():
+                    self._drain(dev)
+                    msg = dev.receive()
+                    if msg and "dps" in msg:
+                        self._on_dps(msg["dps"])
+                    elif msg and msg.get("Err") in ("901", "905"):
+                        raise ConnectionError(msg)
+                    if time.monotonic() - last_hb > 9:
+                        dev.heartbeat(nowait=True)
+                        last_hb = time.monotonic()
+            except Exception as err:  # noqa: BLE001
+                if self.connected:
+                    _LOGGER.warning("Local connection lost: %s", err)
+                self.connected = False
+                self._on_dps({}, offline=True)
+            finally:
                 try:
-                    asyncio.run_coroutine_threadsafe(
-                        self.hass.config_entries.async_reload(entry.config_entry_id),
-                        self.hass.loop
-                    ).result(timeout=3)
-                    time.sleep(1.0)  # wait for TuyaLocal to release the socket
-                except Exception as e:
-                    _LOGGER.debug("Failed to reload TuyaLocal: %s", e)
+                    dev.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._stop.wait(backoff)
+            backoff = min(backoff * 2, 60)
 
-        d = self._get_device(persistent=True)
-        try:
-            for item in sequence:
-                for attempt in range(3):
-                    if isinstance(item, dict):
-                        result = d.set_multiple_values(item)
-                    else:
-                        dp, val = item
-                        result = d.set_value(dp, val)
-                    
-                    if not result or not result.get("Error"):
-                        break
-                        
-                    if attempt == 2:
-                        _LOGGER.warning("send_sequence step %s error after 3 attempts: %s", item, result)
-                    else:
-                        time.sleep(0.1)
-                time.sleep(0.08)
-        except Exception as exc:
-            _LOGGER.error("send_sequence failed: %s", exc)
-            raise
-        finally:
-            d.close()
-            _LOGGER.debug("send_sequence completed, connection released")
+    def _drain(self, dev: tinytuya.Device) -> None:
+        while True:
+            try:
+                dps, fut = self._queue.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                dev.set_multiple_values({str(k): v for k, v in dps.items()}, nowait=True)
+                fut.set_result(True)
+            except Exception as err:  # noqa: BLE001
+                fut.set_exception(err)
+                raise
 
-    def send_dp15(self, b64: str) -> None:
-        """Connect, send raw DP15, and disconnect."""
-        self.send_dp(DP_COMMAND_TRANS, b64)
+    def send(self, dps: dict[str, Any], timeout: float = 10) -> None:
+        """Queue DPs on the persistent connection (the robot allows only 2 local
+        sessions; tuya-local may hold the other one)."""
+        if not self.connected:
+            raise ConnectionError("Robot not connected")
+        fut: Future = Future()
+        self._queue.put((dps, fut))
+        fut.result(timeout=timeout)
 
-    # ── Map fetching ──────────────────────────────────────────────
 
-    def _cloud_sign(self, method: str, path: str, token: str = "") -> dict:
-        cfg = self._config
-        cid = cfg[CONF_CLIENT_ID]
-        cs  = cfg[CONF_CLIENT_SECRET]
-        ts  = str(int(time.time() * 1000))
-        bh  = hashlib.sha256(b"").hexdigest()
-        s2s = "\n".join([method, bh, "", path])
-        msg = cid + (token or "") + ts + s2s
-        sg  = hmac.new(key=cs.encode(), msg=msg.encode(),
-                       digestmod=hashlib.sha256).hexdigest().upper()
-        return {"client_id": cid, "sign": sg, "t": ts,
-                "sign_method": "HMAC-SHA256", "access_token": token or ""}
+class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
+    """Holds DP state, rooms and the rendered map."""
 
-    def _get_cloud_token(self) -> str:
-        import requests
-        if time.time() < self._token_cache["expiry"] - 60 and self._token_cache["token"]:
-            return self._token_cache["token"]
-        region = self._config.get(CONF_REGION, "eu")
-        base   = REGIONS.get(region, REGIONS["eu"])
-        path   = "/v1.0/token?grant_type=1"
-        r = requests.get(base + path, headers=self._cloud_sign("GET", path),
-                         timeout=10).json()
-        if not r.get("success"):
-            raise RuntimeError(f"Cloud token error: {r}")
-        self._token_cache["token"]  = r["result"]["access_token"]
-        self._token_cache["expiry"] = time.time() + r["result"]["expire_time"]
-        return self._token_cache["token"]
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(hass, _LOGGER, name=DOMAIN, config_entry=entry)
+        self.cfg = {**entry.data, **entry.options}
+        self.device_id: str = self.cfg[CONF_DEVICE_ID]
+        self.dps: dict[str, Any] = {}
+        self.available = False
+        self.vmap: VacuumMap | None = None
+        self.map_image: bytes | None = None
+        self.map_meta: dict = {}
+        self.map_updated: float = 0
+        self.map_file_id: str | None = None
+        self.rooms: dict[int, dict] = {}
+        self.last_selection: list[protocol.RoomJob] = []
+        self.robot_position: tuple[int, int] | None = None
+        self._store = Store(hass, STORE_VERSION, f"{DOMAIN}.{entry.entry_id}")
+        self._token: tuple[str, float] | None = None
+        self._link = LocalLink(self.cfg, self._on_dps_thread)
+        self._unsubs: list = []
+        self._prev_status: str | None = None
+        self._map_lock = threading.Lock()
+        self.room_listeners: list = []
 
-    def fetch_and_render_map(self) -> tuple[bytes | None, dict | None]:
-        """Download latest map from Tuya Cloud and render as PNG bytes."""
-        import requests as req
-        if not HAS_PIL:
-            _LOGGER.warning("Pillow not installed — map rendering disabled")
-            return None, None
+    # ── lifecycle ────────────────────────────────────────────────
 
-        cfg    = self._config
-        did    = cfg[CONF_DEVICE_ID]
-        region = cfg.get(CONF_REGION, "eu")
-        base   = REGIONS.get(region, REGIONS["eu"])
-        token  = self._get_cloud_token()
+    @property
+    def has_cloud(self) -> bool:
+        return bool(self.cfg.get(CONF_CLIENT_ID) and self.cfg.get(CONF_CLIENT_SECRET))
 
-        def api_get(path):
-            return req.get(base + path,
-                           headers=self._cloud_sign("GET", path, token),
-                           timeout=15).json()
+    async def async_start(self) -> None:
+        stored = await self._store.async_load() or {}
+        self.rooms = {int(k): v for k, v in stored.get("rooms", {}).items()}
+        self._link.start()
+        if self.has_cloud:
+            self._unsubs.append(async_track_time_interval(
+                self.hass, self._async_periodic_map, timedelta(seconds=MAP_REFRESH_CLEANING)))
+            self.hass.async_create_task(self.async_refresh_map())
 
-        # Try realtime first, then latest stored
-        result = api_get(f"/v1.0/users/sweepers/file/{did}/realtime-map")
-        layout_raw = path_raw = None
+    async def async_stop(self) -> None:
+        self._link.stop()
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs.clear()
 
-        if result.get("success") and result.get("result"):
-            maps = result["result"]
-            for m in maps:
-                url = m.get("map_url", "")
-                if not url: continue
-                data = req.get(url, timeout=30).content
-                if m.get("map_type") == 0: layout_raw = data
-                elif m.get("map_type") == 1: path_raw = data
+    async def _async_update_data(self) -> dict[str, Any]:
+        return self.dps
+
+    # ── local push ───────────────────────────────────────────────
+
+    def _on_dps_thread(self, dps: dict, full: bool = False, offline: bool = False) -> None:
+        self.hass.loop.call_soon_threadsafe(self._on_dps, dps, full, offline)
+
+    @callback
+    def _on_dps(self, dps: dict, full: bool, offline: bool) -> None:
+        if offline:
+            if self.available:
+                self.available = False
+                self.async_set_updated_data(self.dps)
+            return
+        self.available = True
+        if full:
+            self.dps = dict(dps)
         else:
-            # Fall back to stored file
-            r2 = api_get(f"/v1.0/users/sweepers/file/{did}/list?file_type=pic&page_no=1&page_size=1")
-            if r2.get("success") and r2.get("result", {}).get("datas"):
-                fid = r2["result"]["datas"][0]["id"]
-                r3  = api_get(f"/v1.0/users/sweepers/file/{did}/download?id={fid}")
-                res = r3.get("result", {})
-                for key, attr in [("app_map", "layout_raw"), ("robot_map", "path_raw")]:
-                    url = res.get(key)
-                    if url:
-                        data = req.get(url, timeout=30).content
-                        if attr == "layout_raw": layout_raw = data
-                        else: path_raw = data
+            self.dps.update(dps)
+        raw = dps.get(DP_COMMAND)
+        if raw:
+            try:
+                for cmd, payload in protocol.iter_frames(base64.b64decode(raw)):
+                    if cmd == protocol.CMD_ROOM_CLEAN_REPORT:
+                        self.last_selection = protocol.parse_room_selection(payload)
+            except Exception:  # noqa: BLE001
+                _LOGGER.debug("Unparsable DP15 %s", raw)
+        status = self.dps.get(DP_STATUS)
+        if status != self._prev_status:
+            self._on_status_change(self._prev_status, status)
+            self._prev_status = status
+        self.async_set_updated_data(self.dps)
 
-        if not layout_raw:
-            _LOGGER.warning("No layout map available from Tuya Cloud")
-            return None
+    @callback
+    def _on_status_change(self, old: str | None, new: str | None) -> None:
+        if not self.has_cloud or old is None:
+            return
+        if old in STATUS_CLEANING | {"goto_charge"} and new in STATUS_DOCKED:
+            # Cloud publishes the final map ~1-2 min after docking.
+            for delay in (30, 120, 300):
+                async_call_later(self.hass, delay, self._async_delayed_map)
 
-        return self._render_map(layout_raw, path_raw)
-
-    def _render_map(self, layout_raw: bytes, path_raw: bytes | None) -> tuple[bytes | None, dict | None]:
-        """Decode LZ4 map and render PNG — returns (PNG bytes, map_data dict)."""
-        try:
-            from .map_decoder import decode_and_render
-            configured_rooms = self._config.get("rooms", {})
-            return decode_and_render(layout_raw, path_raw, configured_rooms=configured_rooms)
-        except Exception as e:
-            _LOGGER.error("Map render error: %s", e)
-            return None, None
+    async def _async_delayed_map(self, _now) -> None:
+        await self.async_refresh_map(force=True)
 
     @property
-    def map_image(self) -> bytes | None:
-        return self._map_image
+    def status(self) -> str | None:
+        return self.dps.get(DP_STATUS)
 
     @property
-    def map_data(self) -> dict | None:
-        """Return map calibration and room data."""
-        return getattr(self, "_map_data", {})
+    def is_cleaning(self) -> bool:
+        return self.status in STATUS_CLEANING
 
-    def update_map(self) -> None:
-        """Called after cleaning ends — fetch and cache the new map."""
-        img, map_data = self.fetch_and_render_map() or (None, None)
-        if img:
-            self._map_image = img
-            self._map_data = map_data
-            _LOGGER.info("Map updated (%d bytes)", len(img))
+    # ── commands ─────────────────────────────────────────────────
 
-    def _extract_templates_from_dps(self, raw: bytes) -> dict[str, str]:
-        """Extract room templates from CMD 0x51 or CMD 0x53 frames."""
-        templates = {}
-        i = 0
-        while i < len(raw):
-            if raw[i] != 0xAA or i + 3 >= len(raw):
-                i += 1
-                continue
-            length = (raw[i+1] << 8) | raw[i+2]
-            end = i + 3 + length
-            if end > len(raw):
-                i += 1
-                continue
-            frame = raw[i:end]
-            cmd = frame[3]
-
-            # Parse CMD 0x51 (Room configuration command)
-            if cmd == 0x51 and len(frame) >= 6:
-                num_rooms = frame[5]
-                for r in range(num_rooms):
-                    bs = 6 + r * 10
-                    be = bs + 10
-                    if be > len(frame):
-                        break
-                    block = frame[bs:be]
-                    room_id = block[0]
-                    if block[1] != 0x05 or block[2] != 0x00:
-                        continue
-                    # Reconstruct a single-room CMD 0x51 frame
-                    payload = bytes([0x51, 0x01, 0x01]) + bytes(block)
-                    cs = sum(payload) & 0xFF
-                    single_frame = bytes([0xAA, 0x00, len(payload)]) + payload + bytes([cs])
-                    templates[str(room_id)] = single_frame.hex()
-                    _LOGGER.debug("Extracted room template from 0x51: room_id=%d", room_id)
-
-            # Parse CMD 0x53 (Room status report)
-            elif cmd == 0x53 and len(frame) >= 6:
-                num_rooms = frame[5]
-                # CMD 0x53 has 12-byte blocks: [room_id] 05 00 [b1] [b2] [passes] [suction] [water] FF 00 FF 01
-                for r in range(num_rooms):
-                    bs = 6 + r * 12
-                    be = bs + 12
-                    if be > len(frame):
-                        break
-                    block = frame[bs:be]
-                    room_id = block[0]
-                    if block[1] != 0x05 or block[2] != 0x00:
-                        continue
-                    # Reconstruct a 10-byte block for CMD 0x51: first 8 bytes from block + 01 00
-                    block_51 = block[0:8] + bytes([0x01, 0x00])
-                    payload = bytes([0x51, 0x01, 0x01]) + block_51
-                    cs = sum(payload) & 0xFF
-                    single_frame = bytes([0xAA, 0x00, len(payload)]) + payload + bytes([cs])
-                    templates[str(room_id)] = single_frame.hex()
-                    _LOGGER.debug("Extracted room template from 0x53: room_id=%d b1=0x%02X b2=0x%02X",
-                                  room_id, block[3], block[4])
-            i = end
-
-        return templates
-
-    def _cloud_fetch_and_extract_templates(self) -> dict[str, str]:
-        """Fetch recent DP15 logs from Tuya Cloud and extract room templates."""
-        did = self._config[CONF_DEVICE_ID]
-        region = self._config.get(CONF_REGION, "eu")
-        base = REGIONS.get(region, REGIONS["eu"])
+    async def async_send(self, dps: dict[str, Any]) -> None:
+        _LOGGER.debug("send %s", dps)
         try:
-            token = self._get_cloud_token()
-        except Exception as e:
-            _LOGGER.error("Failed to get cloud token: %s", e)
-            return {}
+            await self.hass.async_add_executor_job(self._link.send, dps)
+        except Exception as err:
+            raise HomeAssistantError(f"Unable to send command to the vacuum: {err}") from err
 
-        now_ms = int(time.time() * 1000)
-        # Query logs from the last 2 hours (enough to capture any active clean session)
-        start_ms = now_ms - (2 * 3600 * 1000)
-        
-        # Sort keys alphabetically for the signature
-        params = {
-            "codes": "command_trans",
-            "end_time": now_ms,
-            "size": 50,
-            "start_time": start_ms,
-            "type": 7
-        }
-        sorted_keys = sorted(params.keys())
-        query_str = "&".join(f"{k}={params[k]}" for k in sorted_keys)
-        path = f"/v1.0/devices/{did}/logs?{query_str}"
+    async def async_send_frame(self, frame: bytes) -> None:
+        _LOGGER.debug("send DP15 %s", frame.hex(" "))
+        await self.async_send({DP_COMMAND: protocol.b64(frame)})
 
-        try:
-            r = req.get(
-                base + path,
-                headers=self._cloud_sign("GET", path, token),
-                timeout=15
-            ).json()
+    def room_defaults(self, room_id: int) -> protocol.RoomJob:
+        r = self.rooms.get(room_id, {})
+        return protocol.RoomJob(
+            room_id=room_id,
+            suction=r.get("suction", 2) or 2,
+            water=r.get("water", 0),
+            passes=r.get("passes", 1) or 1,
+        )
+
+    def resolve_room(self, ref: Any) -> int:
+        """Accept a room id (int/str) or a room name (case-insensitive)."""
+        if isinstance(ref, int) or (isinstance(ref, str) and ref.strip().isdigit()):
+            rid = int(ref)
+            if not self.rooms or rid in self.rooms:
+                return rid
+        if isinstance(ref, str):
+            key = ref.strip().casefold()
+            for rid, r in self.rooms.items():
+                if r.get("name", "").casefold() == key:
+                    return rid
+        raise ValueError(f"Unknown room '{ref}'. Known rooms: "
+                         + ", ".join(f"{k}={v.get('name')}" for k, v in sorted(self.rooms.items())))
+
+    # ── cloud ────────────────────────────────────────────────────
+
+    def _sign(self, method: str, path: str, token: str = "") -> dict:
+        cid, secret = self.cfg[CONF_CLIENT_ID], self.cfg[CONF_CLIENT_SECRET]
+        ts = str(int(time.time() * 1000))
+        s2s = "\n".join([method, hashlib.sha256(b"").hexdigest(), "", path])
+        sign = hmac.new(secret.encode(), (cid + token + ts + s2s).encode(), hashlib.sha256).hexdigest().upper()
+        return {"client_id": cid, "sign": sign, "t": ts, "sign_method": "HMAC-SHA256", "access_token": token}
+
+    def _base(self) -> str:
+        return REGIONS.get(self.cfg.get(CONF_REGION, "eu"), REGIONS["eu"])
+
+    def _cloud_get(self, path: str) -> dict:
+        if not self._token or time.time() > self._token[1] - 60:
+            p = "/v1.0/token?grant_type=1"
+            r = requests.get(self._base() + p, headers=self._sign("GET", p), timeout=10).json()
             if not r.get("success"):
-                _LOGGER.error("Failed to fetch logs from Tuya Cloud: %s", r)
-                return {}
-            logs = r.get("result", {}).get("logs", [])
-            
-            templates = {}
-            for log in logs:
-                if log.get("code") == "command_trans" and log.get("value"):
-                    try:
-                        raw = base64.b64decode(log["value"])
-                        extracted = self._extract_templates_from_dps(raw)
-                        if extracted:
-                            templates.update(extracted)
-                    except Exception as ex:
-                        _LOGGER.debug("Failed to parse log entry: %s", ex)
-            return templates
-        except Exception as e:
-            _LOGGER.error("Error fetching DP15 logs from Tuya Cloud: %s", e)
-            return {}
+                raise RuntimeError(f"Tuya token error: {r.get('msg')}")
+            self._token = (r["result"]["access_token"], time.time() + r["result"]["expire_time"])
+        r = requests.get(self._base() + path, headers=self._sign("GET", path, self._token[0]), timeout=15).json()
+        if not r.get("success"):
+            raise RuntimeError(f"Tuya API {path}: {r.get('msg')}")
+        return r
 
-    async def _async_check_cloud_templates(self) -> None:
-        """Query Tuya Cloud DP15 logs and extract templates if missing."""
-        if not self._config.get(CONF_CLIENT_ID) or not self._config.get(CONF_CLIENT_SECRET):
+    def _fetch_map(self, force: bool) -> bool:
+        """Download + render the newest map. Returns True if something changed."""
+        did = self.device_id
+        layout = path = None
+        file_id = None
+        live = self._cloud_get(f"/v1.0/users/sweepers/file/{did}/realtime-map").get("result") or []
+        for m in live:
+            url = m.get("map_url")
+            if not url:
+                continue
+            if m.get("map_type") == 0:
+                layout = requests.get(url, timeout=30).content
+            elif m.get("map_type") == 1:
+                path = requests.get(url, timeout=30).content
+        if layout:
+            file_id = "live:" + hashlib.md5(layout + (path or b"")).hexdigest()
+        else:
+            lst = self._cloud_get(f"/v1.0/users/sweepers/file/{did}/list?file_type=pic&page_no=1&page_size=1")
+            datas = (lst.get("result") or {}).get("datas") or []
+            if not datas:
+                return False
+            file_id = str(datas[0]["id"])
+            if file_id == self.map_file_id and not force:
+                return False
+            res = self._cloud_get(f"/v1.0/users/sweepers/file/{did}/download?id={file_id}").get("result") or {}
+            if res.get("app_map"):
+                layout = requests.get(res["app_map"], timeout=30).content
+            if res.get("robot_map"):
+                path = requests.get(res["robot_map"], timeout=30).content
+        if not layout or (file_id == self.map_file_id and not force):
+            return False
+        vmap = parse_map(layout)
+        if path:
+            extra = parse_path_file(path)
+            if extra:
+                vmap.path = extra
+        if self.is_cleaning and vmap.path:
+            self.robot_position = vmap.path[-1]
+        elif self.status in STATUS_DOCKED:
+            self.robot_position = None
+        png, meta = render(vmap, robot=self.robot_position)
+        self.vmap, self.map_image, self.map_meta = vmap, png, meta
+        self.map_file_id = file_id
+        self.map_updated = time.time()
+        return True
+
+    async def async_refresh_map(self, force: bool = False) -> None:
+        if not self.has_cloud:
             return
 
-        # Find our config entry
-        entry = None
-        for e in self.hass.config_entries.async_entries(DOMAIN):
-            if e.data.get(CONF_DEVICE_ID) == self._config.get(CONF_DEVICE_ID):
-                entry = e
-                break
-        if not entry:
+        def _run() -> bool:
+            if not self._map_lock.acquire(blocking=False):
+                return False
+            try:
+                return self._fetch_map(force)
+            finally:
+                self._map_lock.release()
+
+        try:
+            changed = await self.hass.async_add_executor_job(_run)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Map refresh failed: %s", err)
             return
-
-        rooms = entry.options.get("rooms", entry.data.get("rooms", {}))
-        room_templates = entry.options.get("room_templates", entry.data.get("room_templates", {}))
-        missing = [rid for rid in rooms if str(rid) not in room_templates]
-        
-        if not missing:
+        if not changed or not self.vmap:
             return
+        new_rooms = {
+            rid: {"name": r.name, "order": r.order, "passes": r.passes,
+                  "suction": r.suction, "water": r.water}
+            for rid, r in self.vmap.rooms.items()
+        }
+        if new_rooms and new_rooms != self.rooms:
+            self.rooms = new_rooms
+            await self._store.async_save({"rooms": {str(k): v for k, v in new_rooms.items()}})
+            for listener in list(self.room_listeners):
+                listener()
+        self.async_set_updated_data(self.dps)
 
-        # Check if the vacuum is cleaning
-        tuya_local_id = entry.options.get("tuya_local_entity")
-        is_cleaning = False
-        if tuya_local_id:
-            state = self.hass.states.get(tuya_local_id)
-            if state:
-                is_cleaning = state.state in ["cleaning", "returning", "error", "selectroom", "zone_clean", "goto_pos"]
-
-        if not is_cleaning:
-            return
-
-        _LOGGER.debug("Vacuum is cleaning and missing room template(s) %s. Querying cloud logs...", missing)
-
-        # Call executor to fetch logs and parse templates
-        templates = await self.hass.async_add_executor_job(self._cloud_fetch_and_extract_templates)
-        if templates:
-            # Filter templates to only include new ones
-            new_templates = {k: v for k, v in templates.items() if k not in room_templates}
-            if new_templates:
-                _LOGGER.info("Found new room templates in cloud logs: %s", list(new_templates.keys()))
-                existing = dict(room_templates)
-                existing.update(new_templates)
-                new_options = dict(entry.options)
-                new_options["room_templates"] = existing
-                
-                # Update config entry options. This will trigger entry reload.
-                self.hass.config_entries.async_update_entry(entry, options=new_options)
-
-
+    async def _async_periodic_map(self, _now) -> None:
+        if self.is_cleaning or time.time() - self.map_updated > MAP_REFRESH_IDLE:
+            await self.async_refresh_map()

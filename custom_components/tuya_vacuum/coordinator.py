@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import queue
 import socket
@@ -26,14 +27,20 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from . import protocol
 from .const import (
     CONF_CLIENT_ID, CONF_CLIENT_SECRET, CONF_DEVICE_ID, CONF_DEVICE_IP,
-    CONF_DEVICE_KEY, CONF_DEVICE_VERSION, CONF_REGION, DOMAIN, DP_COMMAND,
+    CONF_DEVICE_KEY, CONF_DEVICE_VERSION, CONF_P2P_PASSWORD, CONF_REGION, DOMAIN, DP_COMMAND,
     DP_STATUS, MAP_REFRESH_CLEANING, MAP_REFRESH_IDLE, REGIONS,
-    STATUS_CLEANING, STATUS_DOCKED,
+    STATUS_CLEANING, STATUS_DOCKED, STATUS_PAUSED, STATUS_RETURNING,
 )
-from .map_decoder import VacuumMap, parse_map, parse_path_file, render
+from .map_decoder import VacuumMap, last_valid_point, parse_map, parse_path_file, render
+from .p2p import CMD_LAN_302, P2PSession, auth_hash
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
+P2P_USER_ID = "tuya_vacuum_local"  # the robot does not check the user id
+
+# Signalling frames carry the bare encrypted JSON (no "3.3" version header).
+if CMD_LAN_302 not in tinytuya.NO_PROTOCOL_HEADER_CMDS:
+    tinytuya.NO_PROTOCOL_HEADER_CMDS.append(CMD_LAN_302)
 
 
 class LocalLink(threading.Thread):
@@ -47,8 +54,9 @@ class LocalLink(threading.Thread):
         self._cloud_key = cloud_key
         self._last_discovery = 0.0
         self._stop = threading.Event()
-        self._queue: queue.Queue[tuple[dict, Future]] = queue.Queue()
+        self._queue: queue.Queue[tuple[str, Any, Future]] = queue.Queue()
         self.connected = False
+        self.on_signal = None  # P2P signalling messages (cmd 0x20) from the robot
 
     def _device(self) -> tinytuya.Device:
         d = tinytuya.Device(
@@ -159,7 +167,11 @@ class LocalLink(threading.Thread):
                 while not self._stop.is_set():
                     self._drain(dev)
                     msg = dev.receive()
-                    if msg and "dps" in msg:
+                    if msg and "header" in msg:
+                        # P2P signalling (cmd 0x20); tinytuya also merges its dps cache in.
+                        if self.on_signal:
+                            self.on_signal(msg)
+                    elif msg and "dps" in msg:
                         self._on_dps(msg["dps"])
                     elif msg and msg.get("Err") in ("901", "905"):
                         raise ConnectionError(msg)
@@ -188,11 +200,15 @@ class LocalLink(threading.Thread):
     def _drain(self, dev: tinytuya.Device) -> None:
         while True:
             try:
-                dps, fut = self._queue.get_nowait()
+                kind, data, fut = self._queue.get_nowait()
             except queue.Empty:
                 return
             try:
-                dev.set_multiple_values({str(k): v for k, v in dps.items()}, nowait=True)
+                if kind == "signal":
+                    raw = json.dumps(data, separators=(",", ":")).encode()
+                    dev._send_receive(tinytuya.MessagePayload(CMD_LAN_302, raw), getresponse=False)
+                else:
+                    dev.set_multiple_values({str(k): v for k, v in data.items()}, nowait=True)
                 fut.set_result(True)
             except Exception as err:  # noqa: BLE001
                 fut.set_exception(err)
@@ -204,8 +220,14 @@ class LocalLink(threading.Thread):
         if not self.connected:
             raise ConnectionError("Robot not connected")
         fut: Future = Future()
-        self._queue.put((dps, fut))
+        self._queue.put(("dps", dps, fut))
         fut.result(timeout=timeout)
+
+    def send_signal(self, msg: dict) -> None:
+        """Queue a P2P signalling message (cmd 0x20) on the local session."""
+        if not self.connected:
+            raise ConnectionError("Robot not connected")
+        self._queue.put(("signal", msg, Future()))
 
 
 class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -237,6 +259,13 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._map_lock = threading.Lock()
         self.room_listeners: list = []
         self._skip_reload = False
+        # Live map over Tuya P2P (optional, needs the device's P2P password)
+        self._p2p: P2PSession | None = None
+        self._live_files: dict[str, bytes] = {}
+        self._live_lock = threading.Lock()
+        self._live_busy = False
+        self.live_active = False
+        self._link.on_signal = self._on_signal_thread
 
     # ── lifecycle ────────────────────────────────────────────────
 
@@ -255,6 +284,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass.async_create_task(self.async_refresh_map())
 
     async def async_stop(self) -> None:
+        self._stop_live()
         self._link.stop()
         for unsub in self._unsubs:
             unsub()
@@ -286,6 +316,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @callback
     def _on_dps(self, dps: dict, full: bool, offline: bool) -> None:
         if offline:
+            self._stop_live()
             if self.available:
                 self.available = False
                 self.async_set_updated_data(self.dps)
@@ -313,6 +344,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if status != self._prev_status:
             self._on_status_change(self._prev_status, status)
             self._prev_status = status
+        self._update_live()
         self.async_set_updated_data(self.dps)
 
     @callback
@@ -328,6 +360,82 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Cloud publishes the final map ~1-2 min after docking.
             for delay in (30, 120, 300):
                 async_call_later(self.hass, delay, self._async_delayed_map)
+
+    # ── live map (Tuya P2P) ──────────────────────────────────────
+
+    @property
+    def has_live(self) -> bool:
+        return bool(self.cfg.get(CONF_P2P_PASSWORD))
+
+    @callback
+    def _update_live(self) -> None:
+        want = (self.has_live and self.available
+                and self.status in STATUS_CLEANING | STATUS_RETURNING | STATUS_PAUSED)
+        if want and self._p2p is None:
+            _LOGGER.debug("Starting live map session")
+            self._p2p = P2PSession(
+                self.device_id, self.cfg[CONF_DEVICE_IP], P2P_USER_ID,
+                auth_hash(self.cfg[CONF_P2P_PASSWORD].strip(), self.cfg[CONF_DEVICE_KEY]),
+                self._link.send_signal, self._on_live_file_thread)
+            self._p2p.start()
+        elif not want and self._p2p is not None:
+            self._stop_live()
+
+    @callback
+    def _stop_live(self) -> None:
+        if self._p2p is not None:
+            _LOGGER.debug("Stopping live map session")
+            self._p2p.stop()
+            self._p2p = None
+        with self._live_lock:
+            self._live_files.clear()
+        self.live_active = False
+
+    def _on_signal_thread(self, msg: dict) -> None:
+        p2p = self._p2p
+        if p2p is not None:
+            p2p.signal_in(msg)
+
+    def _on_live_file_thread(self, name: str, data: bytes) -> None:
+        with self._live_lock:
+            self._live_files[name] = data
+        # cleanPath is the last file of each ~3 s round: render once per round.
+        if name.startswith("cleanPath"):
+            self.hass.loop.call_soon_threadsafe(self._schedule_live_render)
+
+    @callback
+    def _schedule_live_render(self) -> None:
+        if self._p2p is None or self._live_busy:
+            return
+        self._live_busy = True
+        self.hass.async_create_task(self._async_live_render())
+
+    def _live_render_job(self):
+        with self._live_lock:
+            layout = self._live_files.get("map.bin.stream")
+            path = self._live_files.get("cleanPath.bin.stream")
+        if not layout:
+            return None
+        vmap = parse_map(layout)
+        vmap.path = parse_path_file(path) if path else []
+        robot = last_valid_point(vmap) or self.robot_position
+        png, meta = render(vmap, robot=robot, no_go=self.no_go_zones)
+        return vmap, robot, png, meta
+
+    async def _async_live_render(self) -> None:
+        try:
+            result = await self.hass.async_add_executor_job(self._live_render_job)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Live map render failed: %s", err)
+            result = None
+        finally:
+            self._live_busy = False
+        if result is None or self._p2p is None:
+            return
+        self.vmap, self.robot_position, self.map_image, self.map_meta = result
+        self.live_active = True
+        self.path_time = self.map_updated = time.time()
+        self.async_set_updated_data(self.dps)
 
     async def _async_rerender(self) -> None:
         if not self.vmap:
@@ -502,5 +610,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._async_rerender()
 
     async def _async_periodic_map(self, _now) -> None:
+        if self.live_active:
+            return  # the live session is fresher than the cloud
         if self.is_cleaning or time.time() - self.map_updated > MAP_REFRESH_IDLE:
             await self.async_refresh_map()

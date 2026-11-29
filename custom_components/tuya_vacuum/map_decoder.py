@@ -17,11 +17,14 @@ Grid cells: ``room_id << 2`` for rooms, 0xF4 floor without room, 0xF9 wall,
 from __future__ import annotations
 
 import io
+import logging
 import os
 import struct
 from dataclasses import dataclass, field
 
 from PIL import Image, ImageDraw, ImageFont
+
+_LOGGER = logging.getLogger(__name__)
 
 CELL_UNKNOWN = 0xFF
 CELL_FLOOR = 0xF4
@@ -161,12 +164,46 @@ def parse_map(raw: bytes) -> VacuumMap:
 
 
 def parse_path_file(raw: bytes) -> list[tuple[int, int]]:
-    """Parse a standalone ``robot_map`` / path file (same 13-byte header)."""
-    if len(raw) < 13:
+    """Parse a standalone ``robot_map`` / path file (normally a 13-byte header).
+
+    Rarely (seen on the live P2P stream) the header is one byte longer, which
+    shifts every point by a byte. Real paths move in small steps while a
+    misaligned read jumps by thousands, so use the header size that gives the
+    smoothest path.
+    """
+    if len(raw) < 17:
         return []
     n = struct.unpack(">H", raw[7:9])[0]
-    n = min(n, (len(raw) - 13) // 4)
-    return [struct.unpack(">hh", raw[13 + 4 * i:17 + 4 * i]) for i in range(n)]
+
+    def points(off: int) -> list[tuple[int, int]]:
+        cnt = min(n, (len(raw) - off) // 4)
+        return [struct.unpack(">hh", raw[off + 4 * i:off + 4 + 4 * i]) for i in range(cnt)]
+
+    def roughness(pts: list[tuple[int, int]]) -> float:
+        sample = pts[:64]
+        if len(sample) < 2:
+            return 0.0
+        return sum(abs(x1 - x0) + abs(y1 - y0)
+                   for (x0, y0), (x1, y1) in zip(sample, sample[1:])) / (len(sample) - 1)
+
+    best = points(13)
+    if roughness(best) > 1000:  # 13 is right for every normal file; only then look further
+        for off in (14, 12, 15):
+            cand = points(off)
+            if cand and roughness(cand) < roughness(best) / 4:
+                _LOGGER.debug("Path file with %d-byte header: %s", off, raw[:16].hex(" "))
+                best = cand
+                break
+    return best
+
+
+def last_valid_point(vmap: "VacuumMap") -> tuple[int, int] | None:
+    """Last path point that lies on the map grid (the robot's position)."""
+    for x, y in reversed(vmap.path[-20:]):
+        c, r = vmap.to_cell(x, y)
+        if 0 <= c < vmap.width and 0 <= r < vmap.height:
+            return x, y
+    return None
 
 
 MAX_PATH_STEP = 150  # robot units (75 cm): larger jumps start a new segment

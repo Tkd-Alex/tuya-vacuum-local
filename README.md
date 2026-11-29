@@ -5,13 +5,16 @@
 </p>
 
 Home Assistant integration for Tuya-based laser robot vacuums (developed on the
-**Philips HomeRun 3000 Aqua XU3100**). Local push control plus the Tuya Cloud map.
+**Philips HomeRun 3000 Aqua XU3100**). Local push control, the Tuya Cloud map and,
+optionally, a **live map over the LAN** (Tuya P2P).
 
 - **Room cleaning** in any order, with different suction / water / passes per room
 - Native **`vacuum.clean_area`** support → HA areas, Assist, Matter (Alexa, Google, Apple)
 - One **"Clean <room>" button** per room — easy automations and voice routines
 - **Map** with room names, charger, last cleaning path and restricted zones; the
   rooms being cleaned are highlighted live (also when started from the app or voice)
+- Optional **live map**: robot position and cleaning path refreshed every ~3 s during a
+  run, straight from the robot over the LAN, like the official app
 - **Lovelace card + sidebar panel**: tap rooms, press Start — edit a room only if you want
 - Sensors: battery, status, area, time, consumables; selects for suction, water and cleaning mode
 - Self-healing connection: finds the robot again if its IP changes, refreshes the local key from the cloud
@@ -27,6 +30,7 @@ Home Assistant integration for Tuya-based laser robot vacuums (developed on the
 | Device ID, Local key | `pip install tinytuya && python -m tinytuya wizard` |
 | IP address | your router (give the robot a DHCP reservation; if it changes anyway the integration finds it again) |
 | Tuya Cloud Client ID / Secret / region | [platform.tuya.com](https://platform.tuya.com) → Cloud → your project → Overview. Optional, but needed for the **map and room names** |
+| P2P password *(options, optional)* | Enables the **live map** — see [Live map](#live-map) |
 
 > **Two local connections max.** The robot accepts only two local TCP sessions.
 > This integration uses one; `tuya-local` (optional) can keep the other. Close other
@@ -128,14 +132,44 @@ actions:
    *"Alexa, start <name> in the kitchen"*, *"Alexa, send <name> to the dock"*.
    Alexa currently does not forward stop/pause for Matter robot vacuums.
 
-## Live position
-Not available: the robot sends its live position only over Tuya P2P to the app.
-While cleaning, the map highlights the rooms being cleaned; the path of the run is
-downloaded from the cloud a few minutes after docking.
+## Live map
+Like the official app, the integration can show the **robot's position and the path
+being cleaned in real time** (refreshed every ~3 s) instead of only after the run.
+The data comes straight from the robot over your LAN (Tuya P2P): no cloud calls while
+cleaning.
+
+**Enable it**
+1. Get your robot's **P2P password** (8 hexadecimal characters). Tuya only gives it
+   to its own app, so it has to be read once from the app with the guided script
+   [`tools/p2p_password`](tools/p2p_password/README.md). The script uses an Android
+   emulator and takes about 20 minutes the first time.
+2. *Settings → Devices & services → Tuya Vacuum Local → Configure* → paste it in
+   **P2P password (live map)**.
+
+**How it behaves**
+- The live session starts when the robot starts cleaning (also when started from the
+  app or by voice) and stops when it docks. Between runs the map shows the last run
+  from the cloud, as before.
+- The card shows a red **LIVE** badge on the map; it turns grey if no update arrived
+  for 15 s. The map entity has a `live` attribute (`true`/`false`) and
+  `vacuum_position`.
+- Signalling uses the local connection the integration already holds (no third TCP
+  session). The data itself flows over UDP: Home Assistant and the robot must be able to
+  reach each other directly. Different VLANs or Wi-Fi client isolation break it.
+- The password does not depend on the local key, so re-pairing the robot does not
+  require extracting it again.
+- To debug it without Home Assistant: [`tools/p2p_re`](tools/p2p_re/README.md)
+  (`p2p_live_test.py`).
+
+Without the password everything else works as before: while cleaning, the map
+highlights the rooms being cleaned, and the path of the run is downloaded from the
+cloud a few minutes after docking.
 
 ## Protocol
 See [PROTOCOL.md](./PROTOCOL.md) — commands are even, reports odd; room cleaning is a
-single `0x52` frame on DP15; dock is `DP4=chargego`.
+single `0x52` frame on DP15; dock is `DP4=chargego`. The live map (signalling over
+command 0x20, ICE, KCP with AES/HMAC, the streamed files) is in
+[PROTOCOL.md → Live map](./PROTOCOL.md#live-map-tuya-p2p).
 
 ## License
 MIT

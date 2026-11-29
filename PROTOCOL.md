@@ -66,8 +66,166 @@ optional path section: 13-byte header (`count` at bytes 7..8) + `(x:i16, y:i16)`
 Robot coordinates: 1 unit = 5 mm; `col = (x + origin_x) / (res*2)`,
 `row = (origin_y - y) / (res*2)`.
 
-Live robot position / path during cleaning is **not** available locally or via
-the REST API (`realtime-map` is empty); the app receives it over Tuya P2P.
+Live robot position / path during cleaning is **not** available on DP14/DP15 or
+via the REST API (`realtime-map` is empty); the app receives it over Tuya P2P,
+which works entirely on the LAN — see below.
+
+## Live map (Tuya P2P)
+
+Verified 2026-11 by hooking the Tuya Smart app (7.13.6) with Frida and
+decrypting the UDP capture, then reimplemented in
+[`custom_components/tuya_vacuum/p2p.py`](custom_components/tuya_vacuum/p2p.py).
+Research log: [`docs/P2P_LIVE_TASK.md`](docs/P2P_LIVE_TASK.md); tools:
+[`tools/p2p_re`](tools/p2p_re/README.md), [`tools/p2p_password`](tools/p2p_password/README.md).
+
+The robot is an "IPC sweeper": it exposes a file album `ipc_sweeper_robot` over
+Tuya's camera P2P stack and, once asked, **pushes its map, cleaning path and
+navigation path every ~3 s** (also while docked). Layers, bottom-up:
+
+```
+ Tuya local TCP 6668 (existing session) ── cmd 0x20 JSON signalling: offer / answer / candidate / disconnect
+ UDP (host candidates, LAN)            ── STUN binding (ICE)  +  KCP packets
+   KCP segment payload                 ── IV(16) || AES-128-CBC(key, PKCS7(plain)),  20-byte HMAC-SHA1 tag
+     conv 0  (control, stream)         ── auth, album query, start download
+     conv 5  (data, stream)            ── 80-byte header + file chunk, repeated
+```
+
+### P2P password and authentication
+
+The cloud assigns each device a **P2P password** (8 hex chars). The app gets it
+from the mobile API `thing.m.rtc.config.get` (`password` field, next to
+`p2pConfig` and `skill`); it is not exposed by the OpenAPI (`/v1.0/devices`,
+`webrtc-configs`) nor by the HA device-sharing API. The session is authenticated
+with:
+
+```
+user = "admin"
+hash = md5(p2p_password + "||" + local_key)   # lowercase hex
+```
+
+### Signalling — cmd 0x20 on the local socket
+
+Messages are Tuya local-protocol frames with **command 0x20** (`IPC_LAN_302`).
+For protocol 3.3 the payload is `AES-128-ECB(local_key, json)` **without** the
+`3.3` + 12-byte version header (with the header the robot answers
+`parse data error`). The robot replies on the same socket with 0x20 frames,
+several of which can arrive in one TCP read. (The app sends every message
+twice, over LAN and over MQTT protocol 302; LAN alone is enough.)
+
+```json
+{"header": {"type": "offer", "from": "<any id>", "to": "<device id>",
+            "sessionid": "<device id><unix ts><8 random>", "moto_id": "",
+            "trace_id": "...", "is_pre": 0, "p2p_skill": 1603, "security_level": 3, "path": "lan"},
+ "msg": {"sdp": "<SDP>", "preconnect": true, "token": [{"urls": "stun:<any>:3478"}],
+         "tcp_token": {}, "log": {}}}
+```
+
+- `from` is not checked (the app uses the user id).
+- `token` (ICE servers) must be a **non-empty** list, otherwise the robot gathers
+  no candidates at all; a dummy STUN URL works for LAN-only sessions. The app
+  fills it, `tcp_token` and `log` from the cloud RTC config, which is not needed.
+- Then send a `candidate` message:
+  `{"msg": {"candidate": "a=candidate:1 1 UDP 2130706431 <your ip> <udp port> typ host\r\n"}}`.
+- The robot answers with `answer` (SDP), several `candidate` messages
+  (`host` on the LAN, `srflx`, `relay`, then an empty one = end of candidates) and,
+  when the session ends, `disconnect` with `{"close_reason_local": n, "close_reason": n}`
+  (`10` = ICE timeout). Filter by `sessionid`: late messages of old sessions arrive too.
+- Send `disconnect` (`close_reason: 0`) to end a session.
+
+SDP of the offer (the answer has the same shape, `m=application 9 tuya 6001` and
+`AES/KCP 3`):
+
+```
+v=0 / o=- <ts> 1 IN IP4 127.0.0.1 / s=- / t=0 0
+a=group:BUNDLE imm0
+a=msid-semantic: WMS <sessionid>
+m=application 9 imm 6001
+c=IN IP4 0.0.0.0
+a=rtcp:9 IN IP4 0.0.0.0
+a=ice-ufrag:<4 chars>
+a=ice-pwd:<24 chars>
+a=ice-options:trickle
+a=aes-key:<hex of a 16-char ASCII key chosen by the offerer>
+a=mid:imm0
+a=rtpmap:6001 AES/KCP 330
+a=ssrc:0 cname:<from>
+```
+
+The **session key is chosen by whoever sends the offer**; the robot echoes it.
+
+### ICE
+
+Plain RFC 5245 connectivity checks on the UDP socket announced in the candidate.
+**The robot is the controlling agent**: it sends Binding Requests with
+`USERNAME = <our ufrag>:<its ufrag>`, `ICE-CONTROLLING` and finally
+`USE-CANDIDATE`. Answer each with a Binding Success Response
+(`XOR-MAPPED-ADDRESS`, `MESSAGE-INTEGRITY` keyed with **our** `ice-pwd`,
+`FINGERPRINT`); the source address of the request carrying `USE-CANDIDATE` is
+the peer. **Authenticate every request before answering or nominating**: source IP =
+the robot, `USERNAME` = `<our ufrag>:<its ufrag>`, `MESSAGE-INTEGRITY` valid for our
+`ice-pwd`; otherwise any LAN host could get nominated and receive the auth hash.
+Our own checks must use `ICE-CONTROLLED` (claiming CONTROLLING makes the
+robot reply with error 487). Keep answering its checks for the whole session.
+
+### KCP + encryption
+
+Standard KCP header, little-endian, 24 bytes:
+
+```
+conv:u32  cmd:u8 (0x51 push, 0x52 ack)  frg:u8 (always 0, stream mode)  wnd:u16 (0x200)
+ts:u32  sn:u32  una:u32  len:u32   +  payload[len]  +  tag[20]
+tag = HMAC-SHA1(aes_key, header + payload)          # on pushes and acks
+payload = IV[16] || AES-128-CBC(aes_key, IV, PKCS7(plaintext))   # each segment on its own
+```
+
+Plaintexts of consecutive segments of a conv form a byte stream (KCP stream
+mode). Acks: `cmd 0x52`, `ts`/`sn` of the acked segment, `una` = next expected
+sn, `len 0`. Conv 0 carries control messages, conv 5 the files (the client picks
+the data conv in the download request).
+
+### Control messages (conv 0)
+
+All little-endian, starting with magic `0x12345678`.
+
+```
+auth (client → robot, 104 bytes, no reply):
+  magic:u32  0:u32  user[32] ("admin")  hash[64] (32 hex chars, NUL padded)
+
+header of every other message (20 bytes):
+  magic:u32  cmd:u16  sub:u16  flag:u32 (0 request, 1 reply)  100:u16  type:u16  body_len:u32
+
+query album     cmd 5, sub 0, type 12, body 116: ffffffff  "ipc_sweeper_robot"[112]
+  reply         cmd 5, type 12, body 1000 (file index; map.bin, cleanPath.bin, navPath.bin + *.stream)
+start download  cmd 6, sub 1, type 13, body 208:
+                data_conv:u32 (5)  0:u32  "ipc_sweeper_robot"[52]  count:u32 (3)
+                "map.bin.stream"[48]  "cleanPath.bin.stream"[48]  "navPath.bin.stream"[48]
+  reply         cmd 6, type 13, body 8: 05 00 00 00 01 00 00 00
+```
+
+### File stream (conv 5)
+
+A sequence of messages, each an 80-byte header plus the chunk:
+
+```
+1:u32  1000:u32  6:u16  1:u16  seq:u32  n_files:u32  name[48]  chunk_len:u32  total_len:u32  is_last:u32
+chunk[chunk_len]
+```
+
+Chunks are at most 1200 bytes; concatenate the chunks of a name until `is_last`.
+After one *start download* the robot sends the three files every ~3 s until the
+session is closed.
+
+| File | Content |
+|---|---|
+| `map.bin.stream` | Same format as the cloud `app_map` (see [Map file](#map-file-cloud-app_map)) |
+| `cleanPath.bin.stream` | Cleaning path: 13-byte header (`count:u16` at bytes 7..8) + `(x:i16, y:i16)` big-endian points; the **last point is the robot's position** |
+| `navPath.bin.stream` | Navigation path (13 bytes = empty while docked) |
+
+During a run the path restarts from the dock position after relocalising. Once
+(for about a minute) the path header was 14 bytes long, shifting every point by
+one byte; the integration picks the header size that gives the smoothest path.
+When the robot starts a run it may keep sending the previous run's path until it
+has relocalised.
 
 ---
 
@@ -113,7 +271,7 @@ Multiple AA-frames are often **concatenated into a single DP15 write** (a "bundl
 | 9   | enum | suction               | `gentle` `normal` `strong` `strong_plus` (global) |
 | 10  | enum | cistern               | `closed` `low` `middle` `high` (global mop level) |
 | 11  | bool | locate                | Play locating sound |
-| 14  | Raw  | path_data             | Map data — transmitted via Tuya P2P, **not** via local port 6668 |
+| 14  | Raw  | path_data             | Never used locally; the live map comes over Tuya P2P (see [Live map](#live-map-tuya-p2p)) |
 | 15  | Raw  | command_trans         | **Main command channel** — all binary protocol commands |
 | 28  | int  | fault                 | 0=ok, 128=0x80 generic fault, 67108864=0x4000000 stuck/lidar |
 | 29  | int  | total_clean_area      | Cumulative m² |
@@ -126,6 +284,8 @@ Multiple AA-frames are often **concatenated into a single DP15 write** (a "bundl
 > cloud channel, not via the local TCP socket (port 6668). DP14 is defined in the
 > device schema but is never observed carrying map data over the local connection.
 > Use the Tuya Cloud Sweeper API to fetch stored maps after a cleaning session.
+> **Update 2026-11:** the live map is available over Tuya P2P on the LAN, see
+> [Live map (Tuya P2P)](#live-map-tuya-p2p).
 
 ---
 
@@ -318,6 +478,9 @@ DP4 = "pose"
 
 ## Map Data
 
+> **Update 2026-11:** live map/path over LAN P2P: [Live map (Tuya P2P)](#live-map-tuya-p2p).
+> The format of the files below is decoded in [Map file](#map-file-cloud-app_map).
+
 The floor map is **not transmitted via local connection** (port 6668).
 It is uploaded by the robot to Tuya's cloud via a separate P2P channel.
 
@@ -414,6 +577,7 @@ via Tuya P2P protocol (not via local port 6668, not via REST API during cleaning
 - After cleaning: the `robot_map` file from `GET /download` contains the full path.
 - Real-time tracking during cleaning requires implementing the Tuya P2P SDK protocol
   (documented for Android at developer.tuya.com/en/docs/app-development/android-sweeper-p2p).
+  **Done in 2026-11:** see [Live map (Tuya P2P)](#live-map-tuya-p2p).
 
 ### Cloud files — confirmed structure
 

@@ -7,7 +7,7 @@
  *   show_map: true              # optional
  */
 
-const VERSION = "2.4.1";
+const VERSION = "2.5.0";
 
 const I18N = {
   it: {
@@ -27,6 +27,7 @@ const I18N = {
     clear: "Deseleziona", no_map: "Mappa non ancora disponibile", area: "m²", minutes: "min",
     tap_hint: "Tocca le stanze sulla mappa per sceglierle (l'ordine conta)",
     path_from: "Percorso: ultima pulizia completata", no_path: "Nessun percorso (in pulizia o non ancora caricato)",
+    live: "LIVE", live_caption: "Mappa in tempo reale", live_stale: "Live in attesa di dati", updated: "aggiornata alle",
     edit: "Modifica", water_off: "Senza acqua", water_lvl: "Acqua", passes_n: (n) => `${n}×`, reset: "Ripristina",
   },
   en: {
@@ -46,6 +47,7 @@ const I18N = {
     clear: "Clear", no_map: "Map not available yet", area: "m²", minutes: "min",
     tap_hint: "Tap rooms on the map to select them (order matters)",
     path_from: "Path: last completed cleaning", no_path: "No path (cleaning or not uploaded yet)",
+    live: "LIVE", live_caption: "Live map", live_stale: "Live map waiting for data", updated: "updated at",
     edit: "Edit", water_off: "No water", water_lvl: "Water", passes_n: (n) => `${n}×`, reset: "Reset",
   },
 };
@@ -94,6 +96,8 @@ class TuyaVacuumCard extends HTMLElement {
 
   getCardSize() { return this._config?.show_map === false ? 4 : 9; }
 
+  disconnectedCallback() { clearTimeout(this._staleTimer); }
+
   set hass(hass) {
     this._hass = hass;
     if (!this._config) return;
@@ -130,6 +134,7 @@ class TuyaVacuumCard extends HTMLElement {
         </div>
         <div class="map-wrap">
           <div class="viewport">
+            <div class="live-badge" hidden><span class="pulse"></span><span class="live-text"></span></div>
             <div class="map">
               <img alt="" draggable="false">
               <svg class="overlay" preserveAspectRatio="xMidYMid meet"></svg>
@@ -387,8 +392,24 @@ class TuyaVacuumCard extends HTMLElement {
       }
       const pt = mapSt?.attributes?.path_time;
       const lang = this._hass?.locale?.language || "en";
+      const live = okMap && mapSt.attributes.live === true;
+      // The map entity's state is its last update time; >15 s without a frame = stale.
+      const stale = live && Date.now() - new Date(mapSt.state).getTime() > 15000;
+      const badge = $(".live-badge");
+      badge.hidden = !live;
+      badge.classList.toggle("stale", stale);
+      $(".live-text").textContent = t.live;
+      badge.title = stale ? t.live_stale : t.live_caption;
+      clearTimeout(this._staleTimer);
+      if (live && !stale) {
+        // Re-check when the 15 s window expires even if Home Assistant sends nothing new.
+        const due = new Date(mapSt.state).getTime() + 15500 - Date.now();
+        this._staleTimer = setTimeout(() => this._hass && this._update(), Math.max(due, 1000));
+      }
+      const time = (v, opts) => new Date(v).toLocaleString(lang, opts);
       $(".map-caption").textContent = !okMap ? ""
-        : pt ? `${t.path_from} · ${new Date(pt).toLocaleString(lang, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`
+        : live ? `${stale ? t.live_stale : t.live_caption} · ${t.updated} ${time(mapSt.state, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}`
+        : pt ? `${t.path_from} · ${time(pt, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`
         : t.no_path;
       const size = mapSt?.attributes?.image_size;
       if (okMap && size) this._renderOverlay(size);
@@ -530,6 +551,17 @@ const STYLE = `
   .zoom-ctl button { width: 34px; height: 34px; border-radius: 10px; border: 0; cursor: pointer; font: 600 18px/1 system-ui, sans-serif;
     background: var(--card-background-color, #fff); color: var(--primary-text-color); box-shadow: 0 1px 4px rgba(0,0,0,.25); opacity: .9; }
   .viewport:not(.zoomed) .zreset { display: none; }
+  .live-badge { position: absolute; top: 8px; left: 8px; z-index: 2; display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 9px 4px 8px; border-radius: 999px; background: rgba(0,0,0,.62); color: #fff;
+    font: 700 11px/1 system-ui, sans-serif; letter-spacing: .08em; pointer-events: none; box-shadow: 0 1px 4px rgba(0,0,0,.25); }
+  .live-badge[hidden] { display: none; }
+  .live-badge .pulse { width: 8px; height: 8px; border-radius: 50%; background: #e53935;
+    box-shadow: 0 0 0 0 rgba(229,57,53,.7); animation: live-pulse 1.6s ease-out infinite; }
+  .live-badge.stale { background: rgba(60,60,60,.62); }
+  .live-badge.stale .pulse { background: #9e9e9e; animation: none; box-shadow: none; }
+  @keyframes live-pulse { 0% { box-shadow: 0 0 0 0 rgba(229,57,53,.7); } 70% { box-shadow: 0 0 0 7px rgba(229,57,53,0); }
+    100% { box-shadow: 0 0 0 0 rgba(229,57,53,0); } }
+  @media (prefers-reduced-motion: reduce) { .live-badge .pulse, .room.active polygon { animation: none; } }
   .map img { display: block; width: 100%; height: auto; max-height: 62vh; object-fit: contain; user-select: none; }
   .overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
   .room { cursor: pointer; }

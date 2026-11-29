@@ -11,7 +11,7 @@ from homeassistant.core import callback
 
 from .const import (
     CONF_CLIENT_ID, CONF_CLIENT_SECRET, CONF_DEVICE_ID, CONF_DEVICE_IP,
-    CONF_DEVICE_KEY, CONF_DEVICE_VERSION, CONF_REGION, DOMAIN, REGIONS,
+    CONF_DEVICE_KEY, CONF_DEVICE_VERSION, CONF_P2P_PASSWORD, CONF_REGION, DOMAIN, REGIONS,
 )
 
 USER_SCHEMA = vol.Schema({
@@ -85,12 +85,18 @@ class TuyaVacuumConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 class TuyaVacuumOptionsFlow(config_entries.OptionsFlow):
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         cur = {**self.config_entry.data, **self.config_entry.options}
+        errors = {}
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            pw = user_input.get(CONF_P2P_PASSWORD, "").strip()
+            if pw and not (len(pw) == 8 and all(ch in "0123456789abcdefABCDEF" for ch in pw)):
+                errors[CONF_P2P_PASSWORD] = "invalid_p2p_password"
+            else:
+                return self.async_create_entry(data={**user_input, CONF_P2P_PASSWORD: pw.lower()})
         schema = vol.Schema({
             vol.Required(CONF_DEVICE_IP, default=cur.get(CONF_DEVICE_IP, "")): str,
             vol.Optional(CONF_CLIENT_ID, default=cur.get(CONF_CLIENT_ID, "")): str,
             vol.Optional(CONF_CLIENT_SECRET, default=cur.get(CONF_CLIENT_SECRET, "")): str,
             vol.Optional(CONF_REGION, default=cur.get(CONF_REGION, "eu")): vol.In(list(REGIONS)),
+            vol.Optional(CONF_P2P_PASSWORD, default=cur.get(CONF_P2P_PASSWORD, "")): str,
         })
-        return self.async_show_form(step_id="init", data_schema=schema)
+        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

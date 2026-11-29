@@ -30,9 +30,16 @@
           "device_ip": "Indirizzo IP",
           "tuya_client_id": "Tuya Cloud Client ID",
           "tuya_client_secret": "Tuya Cloud Client Secret",
-          "tuya_region": "Regione Tuya Cloud"
+          "tuya_region": "Regione Tuya Cloud",
+          "p2p_password": "Password P2P (mappa live)"
+        },
+        "data_description": {
+          "p2p_password": "Facoltativa. Password P2P di 8 caratteri del dispositivo, usata dall'app Tuya per la mappa live. Se impostata, mappa, percorso e posizione del robot si aggiornano ogni ~3 s durante la pulizia, solo in LAN. Lascia vuoto per disattivare."
         }
       }
+    },
+    "error": {
+      "invalid_p2p_password": "La password P2P è di 8 caratteri esadecimali."
     }
   },
   "entity": {

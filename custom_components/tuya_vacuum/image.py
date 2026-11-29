@@ -47,6 +47,7 @@ class MapImage(TuyaVacuumEntity, ImageEntity):
     def extra_state_attributes(self) -> dict:
         c = self.coordinator
         meta = dict(c.map_meta)
+        meta["live"] = c.live_active
         if c.path_time:
             meta["path_time"] = datetime.fromtimestamp(c.path_time, timezone.utc).isoformat()
         if c.robot_position:

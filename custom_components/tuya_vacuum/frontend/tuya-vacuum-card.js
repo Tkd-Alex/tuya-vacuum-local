@@ -7,7 +7,7 @@
  *   show_map: true              # optional
  */
 
-const VERSION = "2.2.0";
+const VERSION = "2.3.0";
 
 const I18N = {
   it: {
@@ -23,10 +23,10 @@ const I18N = {
     mode: "Modalità", vacuum: "Aspira", mop: "Lava", both: "Aspira + lava",
     suction: "Aspirazione", water: "Acqua", passes: "Passate",
     suction_opts: { gentle: "Eco", normal: "Normale", strong: "Alto", max: "Max" },
-    water_opts: { low: "Basso", medium: "Medio", high: "Alto" },
+    water_opts: { low: "Bassa", medium: "Media", high: "Alta" },
     clear: "Deseleziona", no_map: "Mappa non ancora disponibile", area: "m²", minutes: "min",
     tap_hint: "Tocca le stanze sulla mappa per sceglierle (l'ordine conta)",
-    custom: "Usa preferenze stanza",
+    edit: "Modifica", water_off: "Senza acqua", water_lvl: "Acqua", passes_n: (n) => `${n}×`, reset: "Ripristina",
   },
   en: {
     status: {
@@ -44,7 +44,7 @@ const I18N = {
     water_opts: { low: "Low", medium: "Medium", high: "High" },
     clear: "Clear", no_map: "Map not available yet", area: "m²", minutes: "min",
     tap_hint: "Tap rooms on the map to select them (order matters)",
-    custom: "Use room preferences",
+    edit: "Edit", water_off: "No water", water_lvl: "Water", passes_n: (n) => `${n}×`, reset: "Reset",
   },
 };
 
@@ -71,11 +71,9 @@ class TuyaVacuumCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._selected = [];
-    this._mode = "vacuum";
-    this._suction = "normal";
-    this._water = "medium";
-    this._passes = 1;
-    this._usePrefs = true;
+    this._roomOpts = {};      // per-room overrides, only for rooms the user edited
+    this._global = null;      // whole-home override, null = robot's current settings
+    this._open = null;        // which summary row is expanded ("global" or a room id)
     this._busy = null;
     this._built = false;
   }
@@ -144,13 +142,7 @@ class TuyaVacuumCard extends HTMLElement {
         </div>
         <div class="rooms"></div>
         <div class="hint"></div>
-        <div class="options">
-          <div class="seg mode"></div>
-          <div class="row suction-row"><span class="label"></span><div class="seg suction"></div></div>
-          <div class="row water-row"><span class="label"></span><div class="seg water"></div></div>
-          <div class="row passes-row"><span class="label"></span><div class="seg passes"></div></div>
-          <label class="prefs"><input type="checkbox"><span></span></label>
-        </div>
+        <div class="options"></div>
         <div class="actions">
           <button class="act secondary dock">${icon("home")}<span></span></button>
           <button class="act primary main">${icon("play", 26)}<span></span></button>
@@ -162,7 +154,6 @@ class TuyaVacuumCard extends HTMLElement {
     $(".main").addEventListener("click", () => this._onMain());
     $(".dock").addEventListener("click", () => this._call("vacuum", "return_to_base"));
     $(".locate").addEventListener("click", () => this._call("vacuum", "locate"));
-    $(".prefs input").addEventListener("change", (e) => { this._usePrefs = e.target.checked; this._renderOptions(); });
     $(".overlay").addEventListener("click", (e) => {
       if (this._dragged) return;
       const g = e.target.closest("[data-room]");
@@ -261,6 +252,30 @@ class TuyaVacuumCard extends HTMLElement {
     btn(".zreset", () => { this._z = { s: 1, x: 0, y: 0 }; apply(); });
   }
 
+  /* Room settings: the user's edit if any, else the room's preference in the robot. */
+  _roomPref(id) {
+    const p = this._hass.states[this._config.entity]?.attributes?.room_settings?.[id] || {};
+    const water = p.water || "off";
+    return { mode: water === "off" ? "vacuum" : "both", suction: p.suction || "normal",
+             water: water === "off" ? "medium" : water, passes: Number(p.passes) || 1 };
+  }
+
+  _opts(id) { return this._roomOpts[id] || this._roomPref(id); }
+
+  _editOpts(id) {
+    if (!this._roomOpts[id]) this._roomOpts[id] = { ...this._roomPref(id) };
+    return this._roomOpts[id];
+  }
+
+  /* Whole home: robot's current global suction/water unless the user changed them. */
+  _globalOpts() {
+    if (this._global) return this._global;
+    const a = this._hass.states[this._config.entity]?.attributes || {};
+    const suction = { quiet: "gentle", normal: "normal", strong: "strong", max: "max" }[a.fan_speed] || "normal";
+    const water = { closed: "off", low: "low", middle: "medium", high: "high" }[a.water_level] || "off";
+    return { mode: water === "off" ? "vacuum" : "both", suction, water: water === "off" ? "medium" : water, passes: 1 };
+  }
+
   _toggle(id) {
     const i = this._selected.indexOf(id);
     if (i >= 0) this._selected.splice(i, 1); else this._selected.push(id);
@@ -290,18 +305,22 @@ class TuyaVacuumCard extends HTMLElement {
       return this._call("vacuum", "start");
     }
     const data = { rooms: this._selected.map((r) => this._roomName(r)) };
-    if (!this._usePrefs) {
-      data.passes = this._passes;
-      data.suction = this._mode === "mop" ? "gentle" : this._suction;
-      data.water = this._mode === "vacuum" ? "off" : this._water;
+    if (this._selected.some((id) => this._roomOpts[id])) {
+      const opts = this._selected.map((id) => this._opts(id));
+      data.passes = opts.map((o) => o.passes);
+      data.suction = opts.map((o) => (o.mode === "mop" ? "gentle" : o.suction));
+      data.water = opts.map((o) => (o.mode === "vacuum" ? "off" : o.water));
     }
     await this._call("tuya_vacuum", "clean_rooms", data);
     this._selected = [];
+    this._roomOpts = {};
+    this._open = null;
     this._update();
   }
 
   async _applyGlobal() {
-    if (this._usePrefs) return;
+    if (!this._global) return;
+    const g = this._global;
     const ents = this._hass.entities || {};
     const dev = ents[this._config.entity]?.device_id;
     const find = (key) => Object.keys(ents).find((e) => e.startsWith("select.") && ents[e].device_id === dev
@@ -309,8 +328,8 @@ class TuyaVacuumCard extends HTMLElement {
     const suc = find("suction"), wat = find("water_level");
     const sucMap = { gentle: "gentle", normal: "normal", strong: "strong", max: "strong_plus" };
     const watMap = { off: "closed", low: "low", medium: "middle", high: "high" };
-    if (suc) await this._call("select", "select_option", { entity_id: suc, option: sucMap[this._mode === "mop" ? "gentle" : this._suction] }, false);
-    if (wat) await this._call("select", "select_option", { entity_id: wat, option: watMap[this._mode === "vacuum" ? "off" : this._water] }, false);
+    if (suc) await this._call("select", "select_option", { entity_id: suc, option: sucMap[g.mode === "mop" ? "gentle" : g.suction] }, false);
+    if (wat) await this._call("select", "select_option", { entity_id: wat, option: watMap[g.mode === "vacuum" ? "off" : g.water] }, false);
   }
 
   _rooms() {
@@ -408,27 +427,71 @@ class TuyaVacuumCard extends HTMLElement {
     }).join("");
   }
 
-  _renderOptions() {
-    const t = this.t, $ = this.$;
-    const seg = (el, items, cur, onPick) => {
-      el.innerHTML = items.map(([v, l]) => `<button data-v="${v}" class="${String(v) === String(cur) ? "on" : ""}">${l}</button>`).join("");
-      el.onclick = (e) => { const b = e.target.closest("button"); if (b) { onPick(b.dataset.v); this._renderOptions(); this._update(); } };
-    };
-    $(".prefs span").textContent = t.custom;
-    $(".prefs input").checked = this._usePrefs;
-    const custom = !this._usePrefs;
-    $(".options").classList.toggle("collapsed", !custom);
-    seg($(".mode"), [["vacuum", t.vacuum], ["both", t.both], ["mop", t.mop]], this._mode, (v) => (this._mode = v));
-    $(".suction-row .label").textContent = t.suction;
-    $(".water-row .label").textContent = t.water;
-    $(".passes-row .label").textContent = t.passes;
-    $(".suction-row").style.display = this._mode === "mop" ? "none" : "";
-    $(".water-row").style.display = this._mode === "vacuum" ? "none" : "";
-    $(".passes-row").style.display = this._selected.length ? "" : "none";
-    seg($(".suction"), Object.entries(t.suction_opts), this._suction, (v) => (this._suction = v));
-    seg($(".water"), Object.entries(t.water_opts), this._water, (v) => (this._water = v));
-    seg($(".passes"), [[1, "1×"], [2, "2×"], [3, "3×"]], this._passes, (v) => (this._passes = Number(v)));
+  _summary(o) {
+    const t = this.t;
+    const mode = { vacuum: t.vacuum, both: t.both, mop: t.mop }[o.mode];
+    const parts = [mode];
+    if (o.mode !== "mop") parts.push(t.suction_opts[o.suction]);
+    if (o.mode !== "vacuum") parts.push(`${t.water_lvl} ${t.water_opts[o.water].toLowerCase()}`);
+    if (o.passes > 1) parts.push(t.passes_n(o.passes));
+    return parts.join(" · ");
   }
+
+  _editor(o, onChange) {
+    const t = this.t;
+    const wrap = document.createElement("div");
+    wrap.className = "editor";
+    const row = (label, items, cur, pick, hidden) => {
+      if (hidden) return;
+      const r = document.createElement("div");
+      r.className = label ? "row" : "row full";
+      r.innerHTML = (label ? `<span class="label">${label}</span>` : "") + `<div class="seg"></div>`;
+      const seg = r.querySelector(".seg");
+      seg.innerHTML = items.map(([v, l]) => `<button data-v="${v}" class="${String(v) === String(cur) ? "on" : ""}">${l}</button>`).join("");
+      seg.onclick = (e) => { const b = e.target.closest("button"); if (b) { pick(b.dataset.v); onChange(); } };
+      wrap.appendChild(r);
+    };
+    row("", [["vacuum", t.vacuum], ["both", t.both], ["mop", t.mop]], o.mode, (v) => (o.mode = v));
+    row(t.suction, Object.entries(t.suction_opts), o.suction, (v) => (o.suction = v), o.mode === "mop");
+    row(t.water, Object.entries(t.water_opts), o.water, (v) => (o.water = v), o.mode === "vacuum");
+    if (o !== this._global) row(t.passes, [[1, "1×"], [2, "2×"], [3, "3×"]], o.passes, (v) => (o.passes = Number(v)));
+    return wrap;
+  }
+
+  _renderOptions() {
+    const t = this.t;
+    const box = this.$(".options");
+    box.innerHTML = "";
+    const line = (key, num, title, o, edited, onReset) => {
+      const item = document.createElement("div");
+      item.className = `opt ${this._open === key ? "open" : ""} ${edited ? "edited" : ""}`;
+      item.innerHTML = `<button class="sum">
+          ${num ? `<b>${num}</b>` : ""}<span class="t">${escapeHtml(title)}</span>
+          <span class="s">${escapeHtml(this._summary(o))}</span><span class="pen">✎</span></button>`;
+      item.querySelector(".sum").onclick = () => { this._open = this._open === key ? null : key; this._renderOptions(); };
+      if (this._open === key) {
+        item.appendChild(this._editor(o, () => this._renderOptions()));
+        if (edited) {
+          const r = document.createElement("button");
+          r.className = "reset"; r.textContent = t.reset;
+          r.onclick = () => { onReset(); this._renderOptions(); };
+          item.appendChild(r);
+        }
+      }
+      box.appendChild(item);
+    };
+    if (!this._selected.length) {
+      const o = this._global || this._globalOpts();
+      if (this._open === "global" && !this._global) this._global = { ...o };
+      line("global", "", t.whole_home, this._global || o, !!this._global, () => (this._global = null));
+      return;
+    }
+    this._selected.forEach((id, i) => {
+      if (this._open === id) this._editOpts(id);
+      line(id, i + 1, this._roomName(id), this._opts(id), !!this._roomOpts[id], () => delete this._roomOpts[id]);
+    });
+  }
+
 }
 
 const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -477,15 +540,34 @@ const STYLE = `
   .hint { font-size: .82rem; color: var(--secondary-text-color); margin-top: -6px; }
   .hint:empty { display: none; }
   .options { display: flex; flex-direction: column; gap: 10px; }
-  .options.collapsed > :not(.prefs) { display: none !important; }
+  .options { display: flex; flex-direction: column; gap: 8px; }
+  .opt { border: 1px solid var(--divider-color, rgba(127,127,127,.25)); border-radius: 14px; overflow: hidden; }
+  .opt.edited { border-color: var(--primary-color); }
+  .opt .sum { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: transparent; padding: 10px 12px;
+    font: inherit; color: var(--primary-text-color); cursor: pointer; text-align: left; }
+  .opt .sum b { background: var(--primary-color); color: var(--text-primary-color, #fff); border-radius: 50%; min-width: 22px; height: 22px;
+    display: inline-flex; align-items: center; justify-content: center; font-size: .8rem; }
+  .opt .sum .t { font-weight: 600; white-space: nowrap; }
+  .opt .sum .s { flex: 1; color: var(--secondary-text-color); font-size: .88rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .opt .sum .pen { color: var(--primary-color); }
+  .opt .editor { display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px; }
+  .opt .reset { margin: 0 12px 12px; border: 0; background: transparent; color: var(--primary-color); font: inherit; font-size: .85rem;
+    cursor: pointer; align-self: flex-start; padding: 0; }
+  .row.full .seg { flex: 1; }
   .row { display: flex; align-items: center; gap: 10px; }
+  .per-room { display: flex; flex-direction: column; gap: 10px; }
+  .room-opts { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 14px;
+    border: 1px solid var(--divider-color, rgba(127,127,127,.25)); }
+  .room-title { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--primary-text-color); }
+  .room-title b { background: var(--primary-color); color: var(--text-primary-color, #fff); border-radius: 50%; width: 22px; height: 22px;
+    display: inline-flex; align-items: center; justify-content: center; font-size: .8rem; }
   .label { width: 92px; flex: none; font-size: .88rem; color: var(--secondary-text-color); }
   .seg { display: flex; flex: 1; background: var(--secondary-background-color, rgba(127,127,127,.1)); border-radius: 10px; padding: 3px; gap: 3px; }
   .seg button { flex: 1; border: 0; background: transparent; color: var(--primary-text-color); padding: 8px 6px; border-radius: 8px;
     font: inherit; font-size: .88rem; cursor: pointer; white-space: nowrap; }
   .seg button.on { background: var(--card-background-color, #fff); box-shadow: 0 1px 3px rgba(0,0,0,.18); font-weight: 600; color: var(--primary-color); }
-  .prefs { display: flex; align-items: center; gap: 8px; font-size: .88rem; color: var(--secondary-text-color); cursor: pointer; }
-  .prefs input { accent-color: var(--primary-color); width: 16px; height: 16px; }
+  
+
   .actions { display: grid; grid-template-columns: 1fr 2.2fr 1fr; gap: 10px; }
   .act { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; border: 0; border-radius: 14px;
     padding: 12px 8px; font: inherit; font-size: .85rem; cursor: pointer; min-height: 64px; }

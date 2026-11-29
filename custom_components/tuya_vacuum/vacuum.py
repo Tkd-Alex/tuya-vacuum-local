@@ -27,11 +27,14 @@ _LOGGER = logging.getLogger(__name__)
 SUCTION_IN = vol.In(list(protocol.SUCTION_CODES))
 WATER_IN = vol.In(list(protocol.WATER_CODES))
 
+PASSES_IN = vol.All(vol.Coerce(int), vol.Range(min=1, max=5))
+
+# Each setting is either one value for all rooms or a list with one value per room.
 CLEAN_ROOMS_SCHEMA = {
     vol.Required("rooms"): vol.All(cv.ensure_list, [vol.Any(int, cv.string)], vol.Length(min=1)),
-    vol.Optional("suction"): SUCTION_IN,
-    vol.Optional("water"): WATER_IN,
-    vol.Optional("passes"): vol.All(vol.Coerce(int), vol.Range(min=1, max=5)),
+    vol.Optional("suction"): vol.Any(SUCTION_IN, [SUCTION_IN]),
+    vol.Optional("water"): vol.Any(WATER_IN, [WATER_IN]),
+    vol.Optional("passes"): vol.Any(PASSES_IN, [PASSES_IN]),
 }
 ROOM_PREFS_SCHEMA = {
     vol.Required("rooms"): vol.All(cv.ensure_list, [vol.Any(int, cv.string)], vol.Length(min=1)),
@@ -153,6 +156,15 @@ class TuyaVacuum(TuyaVacuumEntity, StateVacuumEntity):
             "cleaning_mode": c.cleaning_mode,
             "fault_code": c.dps.get(DP_FAULT),
             "rooms": {str(k): v.get("name") for k, v in sorted(c.rooms.items())},
+            # Per-room preferences stored in the robot (used by the card as defaults).
+            "room_settings": {
+                str(k): {
+                    "suction": protocol.SUCTION_NAMES.get(v.get("suction"), "normal"),
+                    "water": protocol.WATER_NAMES.get(v.get("water"), "off"),
+                    "passes": v.get("passes", 1),
+                }
+                for k, v in sorted(c.rooms.items())
+            },
             "selected_rooms": [
                 c.rooms.get(j.room_id, {}).get("name", str(j.room_id)) for j in c.last_selection
             ] if c.is_cleaning else [],

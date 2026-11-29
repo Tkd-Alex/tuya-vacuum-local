@@ -7,7 +7,7 @@
  *   show_map: true              # optional
  */
 
-const VERSION = "2.3.0";
+const VERSION = "2.4.0";
 
 const I18N = {
   it: {
@@ -413,15 +413,20 @@ class TuyaVacuumCard extends HTMLElement {
     const svg = this.$(".overlay");
     svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
     const rooms = this._rooms();
-    const anySel = this._selected.length > 0;
+    // The user's selection wins; otherwise show what the robot is cleaning now
+    // (also when the run was started from Alexa, the app or an automation).
+    const active = this._hass.states[this._config.entity]?.attributes?.cleaning_rooms || [];
+    const order = this._selected.length ? this._selected : active;
+    const mode = this._selected.length ? "sel" : "active";
+    const anySel = order.length > 0;
     svg.innerHTML = rooms.filter((r) => r.outline?.length).map((r) => {
-      const idx = this._selected.indexOf(r.id);
+      const idx = order.indexOf(String(r.id));
       const sel = idx >= 0;
       const color = ROOM_COLORS[Number(r.id) % ROOM_COLORS.length];
       const pts = r.outline.map((p) => p.join(",")).join(" ");
-      return `<g data-room="${r.id}" class="room ${sel ? "sel" : ""} ${anySel && !sel ? "dim" : ""}">
+      return `<g data-room="${r.id}" class="room ${sel ? mode : ""} ${anySel && !sel ? "dim" : ""}">
         <polygon points="${pts}" style="--c:${color}"></polygon>
-        ${sel ? `<g class="badge" transform="translate(${r.pixel_x},${r.pixel_y - 34})">
+        ${sel ? `<g class="badge ${mode}" transform="translate(${r.pixel_x},${r.pixel_y - 34})">
           <circle r="17"></circle><text dy="6">${idx + 1}</text></g>` : ""}
       </g>`;
     }).join("");
@@ -523,6 +528,10 @@ const STYLE = `
   .room polygon { fill: var(--c); fill-opacity: 0; stroke: transparent; stroke-width: 4; transition: fill-opacity .15s, stroke .15s; }
   .room:hover polygon { fill-opacity: .18; }
   .room.sel polygon { fill-opacity: .35; stroke: var(--primary-color); stroke-width: 6; }
+  .room.active polygon { fill-opacity: .3; stroke: var(--success-color, #43a047); stroke-width: 6; stroke-dasharray: 14 10;
+    animation: march 1.2s linear infinite; }
+  @keyframes march { to { stroke-dashoffset: -24; } }
+  .badge.active circle { fill: var(--success-color, #43a047); }
   .room.dim polygon { fill: var(--card-background-color, #fff); fill-opacity: .45; }
   .badge circle { fill: var(--primary-color); stroke: #fff; stroke-width: 3; }
   .badge text { fill: var(--text-primary-color, #fff); font: 700 20px system-ui, sans-serif; text-anchor: middle; pointer-events: none; }

@@ -168,6 +168,8 @@ class TuyaVacuum(TuyaVacuumEntity, StateVacuumEntity):
             "selected_rooms": [
                 c.rooms.get(j.room_id, {}).get("name", str(j.room_id)) for j in c.last_selection
             ] if c.is_cleaning else [],
+            # Room ids the robot is cleaning, in order (also when started from app/voice).
+            "cleaning_rooms": [str(j.room_id) for j in c.last_selection] if c.is_cleaning else [],
         }
 
     # ── segments (native vacuum.clean_area) ──────────────────────

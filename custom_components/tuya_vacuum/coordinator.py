@@ -318,10 +318,24 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _on_status_change(self, old: str | None, new: str | None) -> None:
         if not self.has_cloud or old is None:
             return
+        if new in STATUS_CLEANING and old not in STATUS_CLEANING and self.vmap and self.vmap.path:
+            # A new run started: the stored path belongs to the previous one.
+            self.vmap.path = []
+            self.hass.async_create_task(self._async_rerender())
         if old in STATUS_CLEANING | {"goto_charge"} and new in STATUS_DOCKED:
             # Cloud publishes the final map ~1-2 min after docking.
             for delay in (30, 120, 300):
                 async_call_later(self.hass, delay, self._async_delayed_map)
+
+    async def _async_rerender(self) -> None:
+        if not self.vmap:
+            return
+        vmap = self.vmap
+        png, meta = await self.hass.async_add_executor_job(
+            lambda: render(vmap, robot=self.robot_position, no_go=self.no_go_zones))
+        self.map_image, self.map_meta = png, meta
+        self.map_updated = time.time()
+        self.async_set_updated_data(self.dps)
 
     async def _async_delayed_map(self, _now) -> None:
         await self.async_refresh_map(force=True)
@@ -480,13 +494,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_zones_changed(self) -> None:
         _LOGGER.info("Restricted zones updated: %d zone(s)", len(self.no_go_zones))
         await self._async_save()
-        if self.vmap:
-            vmap = self.vmap
-            png, meta = await self.hass.async_add_executor_job(
-                lambda: render(vmap, robot=self.robot_position, no_go=self.no_go_zones))
-            self.map_image, self.map_meta = png, meta
-            self.map_updated = time.time()
-            self.async_set_updated_data(self.dps)
+        await self._async_rerender()
 
     async def _async_periodic_map(self, _now) -> None:
         if self.is_cleaning or time.time() - self.map_updated > MAP_REFRESH_IDLE:

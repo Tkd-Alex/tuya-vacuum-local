@@ -225,6 +225,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.rooms: dict[int, dict] = {}
         self.last_selection: list[protocol.RoomJob] = []
         self.no_go_zones: list[dict] = []
+        self.path_time: float | None = None  # end of the run whose path is drawn
         self.cleaning_mode: str = "auto"
         self.robot_position: tuple[int, int] | None = None
         self._store = Store(hass, STORE_VERSION, f"{DOMAIN}.{entry.entry_id}")
@@ -321,6 +322,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if new in STATUS_CLEANING and old not in STATUS_CLEANING and self.vmap and self.vmap.path:
             # A new run started: the stored path belongs to the previous one.
             self.vmap.path = []
+            self.path_time = None
             self.hass.async_create_task(self._async_rerender())
         if old in STATUS_CLEANING | {"goto_charge"} and new in STATUS_DOCKED:
             # Cloud publishes the final map ~1-2 min after docking.
@@ -424,12 +426,14 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 path = requests.get(url, timeout=30).content
         if layout:
             file_id = "live:" + hashlib.md5(layout + (path or b"")).hexdigest()
+            run_time = time.time()
         else:
             lst = self._cloud_get(f"/v1.0/users/sweepers/file/{did}/list?file_type=pic&page_no=1&page_size=1")
             datas = (lst.get("result") or {}).get("datas") or []
             if not datas:
                 return False
             file_id = str(datas[0]["id"])
+            run_time = datas[0].get("time")
             if file_id == self.map_file_id and not force:
                 return False
             res = self._cloud_get(f"/v1.0/users/sweepers/file/{did}/download?id={file_id}").get("result") or {}
@@ -451,6 +455,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         png, meta = render(vmap, robot=self.robot_position, no_go=self.no_go_zones)
         self.vmap, self.map_image, self.map_meta = vmap, png, meta
         self.map_file_id = file_id
+        self.path_time = run_time if vmap.path else None
         self.map_updated = time.time()
         return True
 

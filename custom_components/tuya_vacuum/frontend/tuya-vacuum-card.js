@@ -7,7 +7,7 @@
  *   show_map: true              # optional
  */
 
-const VERSION = "2.4.0";
+const VERSION = "2.4.1";
 
 const I18N = {
   it: {
@@ -26,6 +26,7 @@ const I18N = {
     water_opts: { low: "Bassa", medium: "Media", high: "Alta" },
     clear: "Deseleziona", no_map: "Mappa non ancora disponibile", area: "m²", minutes: "min",
     tap_hint: "Tocca le stanze sulla mappa per sceglierle (l'ordine conta)",
+    path_from: "Percorso: ultima pulizia completata", no_path: "Nessun percorso (in pulizia o non ancora caricato)",
     edit: "Modifica", water_off: "Senza acqua", water_lvl: "Acqua", passes_n: (n) => `${n}×`, reset: "Ripristina",
   },
   en: {
@@ -44,6 +45,7 @@ const I18N = {
     water_opts: { low: "Low", medium: "Medium", high: "High" },
     clear: "Clear", no_map: "Map not available yet", area: "m²", minutes: "min",
     tap_hint: "Tap rooms on the map to select them (order matters)",
+    path_from: "Path: last completed cleaning", no_path: "No path (cleaning or not uploaded yet)",
     edit: "Edit", water_off: "No water", water_lvl: "Water", passes_n: (n) => `${n}×`, reset: "Reset",
   },
 };
@@ -140,6 +142,7 @@ class TuyaVacuumCard extends HTMLElement {
           </div>
           <div class="no-map"></div>
         </div>
+        <div class="map-caption"></div>
         <div class="rooms"></div>
         <div class="hint"></div>
         <div class="options"></div>
@@ -382,6 +385,11 @@ class TuyaVacuumCard extends HTMLElement {
         img.dataset.src = pic + mapSt.state;
         img.src = pic;
       }
+      const pt = mapSt?.attributes?.path_time;
+      const lang = this._hass?.locale?.language || "en";
+      $(".map-caption").textContent = !okMap ? ""
+        : pt ? `${t.path_from} · ${new Date(pt).toLocaleString(lang, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`
+        : t.no_path;
       const size = mapSt?.attributes?.image_size;
       if (okMap && size) this._renderOverlay(size);
     }
@@ -535,6 +543,8 @@ const STYLE = `
   .room.dim polygon { fill: var(--card-background-color, #fff); fill-opacity: .45; }
   .badge circle { fill: var(--primary-color); stroke: #fff; stroke-width: 3; }
   .badge text { fill: var(--text-primary-color, #fff); font: 700 20px system-ui, sans-serif; text-anchor: middle; pointer-events: none; }
+  .map-caption { font-size: .78rem; color: var(--secondary-text-color); margin-top: -8px; }
+  .map-caption:empty { display: none; }
   .no-map { padding: 32px 16px; text-align: center; color: var(--secondary-text-color); }
   .no-map:empty { display: none; }
   .rooms { display: flex; flex-wrap: wrap; gap: 8px; }

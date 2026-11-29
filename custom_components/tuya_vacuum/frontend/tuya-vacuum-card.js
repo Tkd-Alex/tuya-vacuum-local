@@ -7,7 +7,7 @@
  *   show_map: true              # optional
  */
 
-const VERSION = "2.1.0";
+const VERSION = "2.2.0";
 
 const I18N = {
   it: {
@@ -129,9 +129,16 @@ class TuyaVacuumCard extends HTMLElement {
           </div>
         </div>
         <div class="map-wrap">
-          <div class="map">
-            <img alt="" draggable="false">
-            <svg class="overlay" preserveAspectRatio="xMidYMid meet"></svg>
+          <div class="viewport">
+            <div class="map">
+              <img alt="" draggable="false">
+              <svg class="overlay" preserveAspectRatio="xMidYMid meet"></svg>
+            </div>
+            <div class="zoom-ctl">
+              <button class="zin" aria-label="Zoom in">+</button>
+              <button class="zout" aria-label="Zoom out">−</button>
+              <button class="zreset" aria-label="Reset zoom">⤢</button>
+            </div>
           </div>
           <div class="no-map"></div>
         </div>
@@ -157,14 +164,101 @@ class TuyaVacuumCard extends HTMLElement {
     $(".locate").addEventListener("click", () => this._call("vacuum", "locate"));
     $(".prefs input").addEventListener("change", (e) => { this._usePrefs = e.target.checked; this._renderOptions(); });
     $(".overlay").addEventListener("click", (e) => {
+      if (this._dragged) return;
       const g = e.target.closest("[data-room]");
       if (g) this._toggle(g.dataset.room);
     });
+    this._initZoom();
     $(".rooms").addEventListener("click", (e) => {
       const b = e.target.closest("[data-room]");
       if (b) this._toggle(b.dataset.room);
       if (e.target.closest(".clear")) { this._selected = []; this._update(); }
     });
+  }
+
+  /* ── zoom & pan: wheel, pinch, drag, double-tap, buttons ── */
+  _initZoom() {
+    const vp = this.$(".viewport"), map = this.$(".map");
+    this._z = { s: 1, x: 0, y: 0 };
+    const pointers = new Map();
+    let start = null;
+    const apply = () => {
+      const { s, x, y } = this._z;
+      map.style.transform = `translate(${x}px, ${y}px) scale(${s})`;
+      vp.classList.toggle("zoomed", s > 1.01);
+    };
+    const clamp = () => {
+      const r = vp.getBoundingClientRect(), z = this._z;
+      z.s = Math.min(6, Math.max(1, z.s));
+      const maxX = 0, minX = r.width - r.width * z.s, maxY = 0, minY = r.height - r.height * z.s;
+      z.x = Math.min(maxX, Math.max(minX, z.x));
+      z.y = Math.min(maxY, Math.max(minY, z.y));
+      if (z.s === 1) { z.x = 0; z.y = 0; }
+    };
+    const zoomAt = (factor, cx, cy) => {
+      const r = vp.getBoundingClientRect(), z = this._z;
+      const px = cx - r.left, py = cy - r.top;
+      const ns = Math.min(6, Math.max(1, z.s * factor));
+      z.x = px - (px - z.x) * (ns / z.s);
+      z.y = py - (py - z.y) * (ns / z.s);
+      z.s = ns; clamp(); apply();
+    };
+    this._zoomAt = zoomAt;
+    vp.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      zoomAt(Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0025)), e.clientX, e.clientY);
+    }, { passive: false });
+    vp.addEventListener("pointerdown", (e) => {
+      if (e.target.closest(".zoom-ctl")) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      this._dragged = false;
+      start = { z: { ...this._z }, pts: new Map(pointers) };
+      if (pointers.size === 1 || this._z.s > 1) vp.setPointerCapture?.(e.pointerId);
+    });
+    vp.addEventListener("pointermove", (e) => {
+      if (!pointers.has(e.pointerId) || !start) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const pts = [...pointers.values()], init = [...start.pts.values()];
+      if (pts.length >= 2 && init.length >= 2) {
+        const d0 = Math.hypot(init[0].x - init[1].x, init[0].y - init[1].y) || 1;
+        const d1 = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        const cx = (pts[0].x + pts[1].x) / 2, cy = (pts[0].y + pts[1].y) / 2;
+        this._z = { ...start.z };
+        zoomAt(d1 / d0, cx, cy);
+        this._dragged = true;
+      } else if (pts.length === 1 && this._z.s > 1) {
+        const p0 = init[0];
+        const dx = pts[0].x - p0.x, dy = pts[0].y - p0.y;
+        if (Math.abs(dx) + Math.abs(dy) > 6) this._dragged = true;
+        this._z.x = start.z.x + dx; this._z.y = start.z.y + dy;
+        clamp(); apply();
+      }
+    });
+    const end = (e) => {
+      pointers.delete(e.pointerId);
+      start = pointers.size ? { z: { ...this._z }, pts: new Map(pointers) } : null;
+      if (!pointers.size) setTimeout(() => (this._dragged = false), 0);
+    };
+    vp.addEventListener("pointerup", end);
+    vp.addEventListener("pointercancel", end);
+    let lastTap = 0;
+    vp.addEventListener("dblclick", (e) => { e.preventDefault(); this._z = { s: 1, x: 0, y: 0 }; apply(); });
+    vp.addEventListener("touchend", (e) => {
+      const now = Date.now();
+      if (now - lastTap < 280 && e.changedTouches.length === 1 && !this._dragged) {
+        const t = e.changedTouches[0];
+        if (this._z.s > 1) { this._z = { s: 1, x: 0, y: 0 }; apply(); } else zoomAt(2.5, t.clientX, t.clientY);
+      }
+      lastTap = now;
+    });
+    const btn = (sel, f) => this.$(sel).addEventListener("click", (e) => {
+      e.stopPropagation();
+      const r = vp.getBoundingClientRect();
+      f(r.left + r.width / 2, r.top + r.height / 2);
+    });
+    btn(".zin", (cx, cy) => zoomAt(1.6, cx, cy));
+    btn(".zout", (cx, cy) => zoomAt(1 / 1.6, cx, cy));
+    btn(".zreset", () => { this._z = { s: 1, x: 0, y: 0 }; apply(); });
   }
 
   _toggle(id) {
@@ -263,7 +357,7 @@ class TuyaVacuumCard extends HTMLElement {
       const img = $(".map img");
       const pic = mapSt?.attributes?.entity_picture;
       const okMap = pic && mapSt.state !== "unavailable";
-      $(".map").style.display = okMap ? "" : "none";
+      $(".viewport").style.display = okMap ? "" : "none";
       $(".no-map").textContent = okMap ? "" : t.no_map;
       if (okMap && img.dataset.src !== pic + mapSt.state) {
         img.dataset.src = pic + mapSt.state;
@@ -352,7 +446,14 @@ const STYLE = `
   .stat { display: inline-flex; align-items: center; gap: 2px; }
   .battery { color: var(--primary-text-color); font-weight: 500; }
   .map-wrap { border-radius: 14px; background: var(--secondary-background-color, rgba(127,127,127,.08)); overflow: hidden; }
-  .map { position: relative; width: 100%; touch-action: manipulation; }
+  .viewport { position: relative; overflow: hidden; touch-action: none; }
+  .viewport.zoomed { cursor: grab; }
+  .viewport.zoomed:active { cursor: grabbing; }
+  .map { position: relative; width: 100%; transform-origin: 0 0; will-change: transform; }
+  .zoom-ctl { position: absolute; right: 8px; bottom: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .zoom-ctl button { width: 34px; height: 34px; border-radius: 10px; border: 0; cursor: pointer; font: 600 18px/1 system-ui, sans-serif;
+    background: var(--card-background-color, #fff); color: var(--primary-text-color); box-shadow: 0 1px 4px rgba(0,0,0,.25); opacity: .9; }
+  .viewport:not(.zoomed) .zreset { display: none; }
   .map img { display: block; width: 100%; height: auto; max-height: 62vh; object-fit: contain; user-select: none; }
   .overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
   .room { cursor: pointer; }

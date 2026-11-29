@@ -149,6 +149,11 @@ class LocalLink(threading.Thread):
                 backoff = 2
                 failures = 0
                 self._on_dps(status["dps"], full=True)
+                # Silent state query (what the app sends when opened): the robot
+                # answers with its status snapshot incl. restricted zones (0x39).
+                # Only while docked — 0x4C also means "resume" when paused.
+                if status["dps"].get(DP_STATUS) in STATUS_DOCKED:
+                    dev.set_value(DP_COMMAND, protocol.b64(protocol.frame(protocol.CMD_RESUME)), nowait=True)
                 dev.set_socketTimeout(1)
                 last_hb = time.monotonic()
                 while not self._stop.is_set():

@@ -32,6 +32,10 @@ class MapImage(TuyaVacuumEntity, ImageEntity):
     def available(self) -> bool:
         return self.coordinator.map_image is not None
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._handle_coordinator_update()
+
     @callback
     def _handle_coordinator_update(self) -> None:
         if self.coordinator.map_updated != self._stamp:

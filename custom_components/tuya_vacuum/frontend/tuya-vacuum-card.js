@@ -7,7 +7,7 @@
  *   show_map: true              # optional
  */
 
-const VERSION = "2.5.1";
+const VERSION = "2.5.2";
 
 const I18N = {
   it: {

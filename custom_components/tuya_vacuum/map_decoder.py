@@ -286,11 +286,15 @@ def render(
             s[2] += 1
 
     # Last cleaning path.
-    # Thick white stroke over a darker casing, so it stays readable on pale room colours.
+    # Semi-transparent white, drawn on its own layer so it blends with the room colours
+    # (ImageDraw on an RGBA image overwrites alpha instead of blending).
     segs = [[(c * scale + scale / 2, r * scale + scale / 2) for c, r in seg] for seg in path_segments(vmap)]
-    for fill, width in (((40, 40, 40, 140), max(5, scale + 2)), ((255, 255, 255, 240), max(3, scale))):
+    if segs:
+        path_layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        pd = ImageDraw.Draw(path_layer)
         for pts in segs:
-            draw.line(pts, fill=fill, width=width, joint="curve")
+            pd.line(pts, fill=(255, 255, 255, 190), width=max(3, scale - 1), joint="curve")
+        img.alpha_composite(path_layer)
 
     # Restricted zones (drawn on a separate layer for transparency).
     nogo_px: list[list[list[float]]] = []

@@ -322,10 +322,9 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.async_set_updated_data(self.dps)
             return
         self.available = True
-        if full:
-            self.dps = dict(dps)
-        else:
-            self.dps.update(dps)
+        # A status reply after (re)connecting doesn't carry every DP (e.g. clean
+        # area/time): merge it so those keep their last value instead of going unknown.
+        self.dps.update(dps)
         raw = dps.get(DP_COMMAND)
         if raw:
             try:

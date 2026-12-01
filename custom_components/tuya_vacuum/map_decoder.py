@@ -286,9 +286,11 @@ def render(
             s[2] += 1
 
     # Last cleaning path.
-    for seg in path_segments(vmap):
-        pts = [(c * scale + scale / 2, r * scale + scale / 2) for c, r in seg]
-        draw.line(pts, fill=(255, 255, 255, 230), width=max(2, scale // 2), joint="curve")
+    # Thick white stroke over a darker casing, so it stays readable on pale room colours.
+    segs = [[(c * scale + scale / 2, r * scale + scale / 2) for c, r in seg] for seg in path_segments(vmap)]
+    for fill, width in (((40, 40, 40, 140), max(5, scale + 2)), ((255, 255, 255, 240), max(3, scale))):
+        for pts in segs:
+            draw.line(pts, fill=fill, width=width, joint="curve")
 
     # Restricted zones (drawn on a separate layer for transparency).
     nogo_px: list[list[list[float]]] = []

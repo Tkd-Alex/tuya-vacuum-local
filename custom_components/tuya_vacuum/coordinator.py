@@ -418,8 +418,33 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         vmap = parse_map(layout)
         vmap.path = parse_path_file(path) if path else []
         robot = last_valid_point(vmap) or self.robot_position
+        self._log_live_round(vmap, layout, path, robot)
         png, meta = render(vmap, robot=robot, no_go=self.no_go_zones)
         return vmap, robot, png, meta
+
+    def _log_live_round(self, vmap, layout: bytes, path: bytes | None, robot) -> None:
+        """Diagnostics for the live map: the frame of each round, and a warning
+        when it changes or the robot lands off the floor (map drawn shifted)."""
+        frame = (vmap.width, vmap.height, vmap.origin_x, vmap.origin_y, vmap.resolution, vmap.charger)
+        cell = None
+        if robot:
+            c, r = vmap.to_cell(*robot)
+            if 0 <= int(c) < vmap.width and 0 <= int(r) < vmap.height:
+                cell = vmap.grid[int(r) * vmap.width + int(c)]
+        _LOGGER.debug(
+            "Live round: frame(w,h,ox,oy,res,chg)=%s map_hdr=%s path_hdr=%s pts=%d first=%s last=%s robot=%s cell=%s",
+            frame, layout[:24].hex(" "), path[:16].hex(" ") if path else None, len(vmap.path),
+            vmap.path[0] if vmap.path else None, vmap.path[-1] if vmap.path else None,
+            robot, None if cell is None else f"0x{cell:02x}")
+        prev = getattr(self, "_live_frame", None)
+        if prev is not None and prev != frame:
+            _LOGGER.warning("Live map frame changed: %s -> %s (map_hdr %s)", prev, frame, layout[:24].hex(" "))
+        self._live_frame = frame
+        off = robot is not None and (cell is None or cell == 0xFF)  # 0xFF: unknown cell
+        if off and not getattr(self, "_live_off_warned", False):
+            _LOGGER.warning("Live robot position %s is off the map floor (frame %s, path_hdr %s, last pts %s)",
+                            robot, frame, path[:16].hex(" ") if path else None, vmap.path[-5:])
+        self._live_off_warned = off
 
     async def _async_live_render(self) -> None:
         try:

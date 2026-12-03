@@ -7,7 +7,7 @@
  *   show_map: true              # optional
  */
 
-const VERSION = "2.5.2";
+const VERSION = "2.5.3";
 
 const I18N = {
   it: {
@@ -212,8 +212,10 @@ class TuyaVacuumCard extends HTMLElement {
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       this._dragged = false;
       start = { z: { ...this._z }, pts: new Map(pointers) };
-      if (pointers.size === 1 || this._z.s > 1) vp.setPointerCapture?.(e.pointerId);
+      // No pointer capture here: Chrome then retargets the click to the viewport
+      // and room taps on the overlay stop working. Capture once a drag starts.
     });
+    const capture = () => { for (const id of pointers.keys()) { try { vp.setPointerCapture(id); } catch (_) { /* gone */ } } };
     vp.addEventListener("pointermove", (e) => {
       if (!pointers.has(e.pointerId) || !start) return;
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -224,11 +226,12 @@ class TuyaVacuumCard extends HTMLElement {
         const cx = (pts[0].x + pts[1].x) / 2, cy = (pts[0].y + pts[1].y) / 2;
         this._z = { ...start.z };
         zoomAt(d1 / d0, cx, cy);
+        if (!this._dragged) capture();
         this._dragged = true;
       } else if (pts.length === 1 && this._z.s > 1) {
         const p0 = init[0];
         const dx = pts[0].x - p0.x, dy = pts[0].y - p0.y;
-        if (Math.abs(dx) + Math.abs(dy) > 6) this._dragged = true;
+        if (!this._dragged && Math.abs(dx) + Math.abs(dy) > 6) { this._dragged = true; capture(); }
         this._z.x = start.z.x + dx; this._z.y = start.z.y + dy;
         clamp(); apply();
       }

@@ -7,7 +7,7 @@
  *   show_map: true              # optional
  */
 
-const VERSION = "2.5.3";
+const VERSION = "2.5.4";
 
 const I18N = {
   it: {
@@ -315,13 +315,13 @@ class TuyaVacuumCard extends HTMLElement {
       await this._applyGlobal();
       return this._call("vacuum", "start");
     }
+    // Always send what the card shows. Without explicit values the backend lets the
+    // cleaning-mode select (e.g. "vacuum") override the room preferences shown here.
     const data = { rooms: this._selected.map((r) => this._roomName(r)) };
-    if (this._selected.some((id) => this._roomOpts[id])) {
-      const opts = this._selected.map((id) => this._opts(id));
-      data.passes = opts.map((o) => o.passes);
-      data.suction = opts.map((o) => (o.mode === "mop" ? "gentle" : o.suction));
-      data.water = opts.map((o) => (o.mode === "vacuum" ? "off" : o.water));
-    }
+    const opts = this._selected.map((id) => this._opts(id));
+    data.passes = opts.map((o) => o.passes);
+    data.suction = opts.map((o) => (o.mode === "mop" ? "gentle" : o.suction));
+    data.water = opts.map((o) => (o.mode === "vacuum" ? "off" : o.water));
     await this._call("tuya_vacuum", "clean_rooms", data);
     this._selected = [];
     this._roomOpts = {};

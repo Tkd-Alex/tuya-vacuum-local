@@ -31,10 +31,12 @@
           "tuya_client_id": "Tuya Cloud Client ID",
           "tuya_client_secret": "Tuya Cloud Client Secret",
           "tuya_region": "Regione Tuya Cloud",
-          "p2p_password": "Password P2P (mappa live)"
+          "p2p_password": "Password P2P (mappa live)",
+          "standard_protocol": "Standard Tuya protocol (Liectroux X6)"
         },
         "data_description": {
-          "p2p_password": "Facoltativa. Password P2P di 8 caratteri del dispositivo, usata dall'app Tuya per la mappa live. Se impostata, mappa, percorso e posizione del robot si aggiornano ogni ~3 s durante la pulizia, solo in LAN. Lascia vuoto per disattivare."
+          "p2p_password": "Facoltativa. Password P2P di 8 caratteri del dispositivo, usata dall'app Tuya per la mappa live. Se impostata, mappa, percorso e posizione del robot si aggiornano ogni ~3 s durante la pulizia, solo in LAN. Lascia vuoto per disattivare.",
+          "standard_protocol": "Enable for models that use the standard Tuya laser-vacuum commands: room cleaning with frame 0x14, return to dock with goto_charge, consumables reported in hours. Adds reset buttons, do not disturb, resume cleaning and volume."
         }
       }
     },
@@ -65,6 +67,18 @@
     "button": {
       "clean_room": {
         "name": "Pulisci {room}"
+      },
+      "reset_edge_brush": {
+        "name": "Reset side brush"
+      },
+      "reset_roll_brush": {
+        "name": "Reset main brush"
+      },
+      "reset_filter": {
+        "name": "Reset filter"
+      },
+      "reset_mop": {
+        "name": "Reset mop cloth"
       }
     },
     "select": {
@@ -132,6 +146,19 @@
       },
       "mop": {
         "name": "Vita panno"
+      }
+    },
+    "switch": {
+      "do_not_disturb": {
+        "name": "Do not disturb"
+      },
+      "resume_cleaning": {
+        "name": "Resume cleaning"
+      }
+    },
+    "number": {
+      "volume": {
+        "name": "Volume"
       }
     }
   },

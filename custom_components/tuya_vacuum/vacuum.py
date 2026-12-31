@@ -203,7 +203,8 @@ class TuyaVacuum(TuyaVacuumEntity, StateVacuumEntity):
         await self.coordinator.async_send({DP_POWER_GO: False})
 
     async def async_return_to_base(self, **kwargs: Any) -> None:
-        await self.coordinator.async_send({DP_MODE: "chargego"})
+        mode = "goto_charge" if self.coordinator.standard_protocol else "chargego"
+        await self.coordinator.async_send({DP_MODE: mode})
 
     async def async_locate(self, **kwargs: Any) -> None:
         await self.coordinator.async_send({DP_SEEK: True})
@@ -244,7 +245,11 @@ class TuyaVacuum(TuyaVacuumEntity, StateVacuumEntity):
             if mode == "mop" and opts.get("suction") is None:
                 j.suction = 1
         _LOGGER.info("Room clean: %s", jobs)
-        await c.async_send_frame(protocol.build_room_clean(jobs))
+        await c.async_clean_rooms(
+            jobs,
+            set_suction=opts.get("suction") is not None or mode == "mop",
+            set_water=opts.get("water") is not None or mode != "auto",
+        )
 
     async def async_clean_rooms(self, rooms: list, **opts: Any) -> None:
         await self._clean(self._resolve(rooms), opts)

@@ -17,7 +17,8 @@ from .coordinator import TuyaVacuumCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = [Platform.VACUUM, Platform.IMAGE, Platform.SENSOR, Platform.BUTTON, Platform.SELECT]
+PLATFORMS = [Platform.VACUUM, Platform.IMAGE, Platform.SENSOR, Platform.BUTTON, Platform.SELECT,
+             Platform.SWITCH, Platform.NUMBER]
 STATIC_URL = "/tuya_vacuum_static"
 CARD_JS = "tuya-vacuum-card.js"
 PANEL_URL = "tuya-vacuum"

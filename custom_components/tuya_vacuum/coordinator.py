@@ -1,6 +1,7 @@
 """Coordinator: local push connection + Tuya Cloud map fetching."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -30,6 +31,7 @@ from .const import (
     CONF_DEVICE_KEY, CONF_DEVICE_VERSION, CONF_P2P_PASSWORD, CONF_REGION, DOMAIN, DP_COMMAND,
     DP_STATUS, MAP_REFRESH_CLEANING, MAP_REFRESH_IDLE, REGIONS,
     STATUS_CLEANING, STATUS_DOCKED, STATUS_PAUSED, STATUS_RETURNING,
+    CONF_STANDARD_PROTOCOL, DP_MODE, DP_SUCTION, DP_WATER, SUCTION_OPTIONS, WATER_OPTIONS,
 )
 from .map_decoder import VacuumMap, last_valid_point, parse_map, parse_path_file, render
 from .p2p import CMD_LAN_302, P2PSession, auth_hash
@@ -397,7 +399,7 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _on_live_file_thread(self, name: str, data: bytes) -> None:
         with self._live_lock:
-            self._live_files[name] = data
+            self._live_files[name.removesuffix(".stream")] = data  # X6 sends names without it
         # cleanPath is the last file of each ~3 s round: render once per round.
         if name.startswith("cleanPath"):
             self.hass.loop.call_soon_threadsafe(self._schedule_live_render)
@@ -411,8 +413,8 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _live_render_job(self):
         with self._live_lock:
-            layout = self._live_files.get("map.bin.stream")
-            path = self._live_files.get("cleanPath.bin.stream")
+            layout = self._live_files.get("map.bin")
+            path = self._live_files.get("cleanPath.bin")
         if not layout:
             return None
         vmap = parse_map(layout)
@@ -494,6 +496,28 @@ class TuyaVacuumCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_send_frame(self, frame: bytes) -> None:
         _LOGGER.debug("send DP15 %s", frame.hex(" "))
         await self.async_send({DP_COMMAND: protocol.b64(frame)})
+
+    @property
+    def standard_protocol(self) -> bool:
+        return bool(self.cfg.get(CONF_STANDARD_PROTOCOL))
+
+    async def async_clean_rooms(self, jobs, set_suction: bool = False, set_water: bool = False) -> None:
+        """Start a room cleaning with the frame the model understands."""
+        if not self.standard_protocol:
+            await self.async_send_frame(protocol.build_room_clean(jobs))
+            return
+        # The 0x14 frame has no per-room suction/water: use the global DPs.
+        dps = {}
+        if set_suction:
+            dps[DP_SUCTION] = SUCTION_OPTIONS[max(1, min(4, jobs[0].suction)) - 1]
+        if set_water:
+            dps[DP_WATER] = WATER_OPTIONS[max(0, min(3, jobs[0].water))]
+        if dps:
+            await self.async_send(dps)
+        await self.async_send_frame(protocol.build_room_clean_std(
+            [j.room_id for j in jobs], max(j.passes for j in jobs)))
+        await asyncio.sleep(1.5)
+        await self.async_send({DP_MODE: "select_room"})
 
     def room_defaults(self, room_id: int) -> protocol.RoomJob:
         r = self.rooms.get(room_id, {})

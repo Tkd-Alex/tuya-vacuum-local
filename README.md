@@ -19,6 +19,12 @@ optionally, a **live map over the LAN** (Tuya P2P).
 - Sensors: battery, status, area, time, consumables; selects for suction, water and cleaning mode
 - Self-healing connection: finds the robot again if its IP changes, refreshes the local key from the cloud
 
+## Liectroux X6 (standard Tuya protocol)
+
+Tested on a Liectroux X6 (product `usplrlxetnlmagaj`, local protocol 3.3). After adding the
+device, enable **Standard Tuya protocol** in the integration options. Zone and spot cleaning
+still use the original frames and were not tested on this model.
+
 ## Installation
 
 1. HACS → ⋮ → *Custom repositories* → `https://github.com/Tkd-Alex/tuya-vacuum-local` (Integration)

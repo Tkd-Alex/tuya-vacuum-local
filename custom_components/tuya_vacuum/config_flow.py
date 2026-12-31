@@ -11,7 +11,7 @@ from homeassistant.core import callback
 
 from .const import (
     CONF_CLIENT_ID, CONF_CLIENT_SECRET, CONF_DEVICE_ID, CONF_DEVICE_IP,
-    CONF_DEVICE_KEY, CONF_DEVICE_VERSION, CONF_P2P_PASSWORD, CONF_REGION, DOMAIN, REGIONS,
+    CONF_DEVICE_KEY, CONF_DEVICE_VERSION, CONF_P2P_PASSWORD, CONF_REGION, CONF_STANDARD_PROTOCOL, DOMAIN, REGIONS,
 )
 
 USER_SCHEMA = vol.Schema({
@@ -98,5 +98,6 @@ class TuyaVacuumOptionsFlow(config_entries.OptionsFlow):
             vol.Optional(CONF_CLIENT_SECRET, default=cur.get(CONF_CLIENT_SECRET, "")): str,
             vol.Optional(CONF_REGION, default=cur.get(CONF_REGION, "eu")): vol.In(list(REGIONS)),
             vol.Optional(CONF_P2P_PASSWORD, default=cur.get(CONF_P2P_PASSWORD, "")): str,
+            vol.Optional(CONF_STANDARD_PROTOCOL, default=cur.get(CONF_STANDARD_PROTOCOL, False)): bool,
         })
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

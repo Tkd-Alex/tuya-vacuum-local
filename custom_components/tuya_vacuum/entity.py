@@ -1,11 +1,19 @@
 """Base entity."""
 from __future__ import annotations
 
+from homeassistant.const import EntityCategory
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 from .coordinator import TuyaVacuumCoordinator
+
+
+class ConfigExtra:
+    """Auxiliary entities: Configuration category, hidden by default."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_visible_default = False
 
 
 class TuyaVacuumEntity(CoordinatorEntity[TuyaVacuumCoordinator]):

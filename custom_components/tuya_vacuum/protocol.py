@@ -81,6 +81,11 @@ def build_room_clean(jobs: list[RoomJob]) -> bytes:
     return frame(CMD_ROOM_CLEAN, payload)
 
 
+def build_room_clean_std(room_ids: list[int], passes: int = 1) -> bytes:
+    """0x14 - standard Tuya room selection (Liectroux X6). Only selects; DP4 starts."""
+    return frame(0x14, [max(1, min(5, passes)), len(room_ids)] + [r & 0xFF for r in room_ids])
+
+
 def build_room_prefs(jobs: list[RoomJob]) -> bytes:
     """0x50 — persist per-room preferences in the robot (does not start)."""
     payload = [0x01, len(jobs)]

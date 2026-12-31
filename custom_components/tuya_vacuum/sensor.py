@@ -70,6 +70,10 @@ async def async_setup_entry(
     async_add_entities(VacSensor(entry.runtime_data, d) for d in SENSORS)
 
 
+CONSUMABLE_DPS = {"edge_brush": DP_EDGE_BRUSH, "roll_brush": DP_ROLL_BRUSH,
+                  "filter": DP_FILTER, "mop": DP_MOP}
+
+
 class VacSensor(TuyaVacuumEntity, SensorEntity):
     entity_description: VacSensorDescription
 
@@ -79,4 +83,8 @@ class VacSensor(TuyaVacuumEntity, SensorEntity):
 
     @property
     def native_value(self):
+        # Standard-protocol models already report the consumables in hours.
+        dp = CONSUMABLE_DPS.get(self.entity_description.key)
+        if dp and self.coordinator.standard_protocol:
+            return self.coordinator.dps.get(dp)
         return self.entity_description.value_fn(self.coordinator.dps)

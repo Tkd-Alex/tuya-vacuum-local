@@ -103,7 +103,9 @@ class VacuumMap:
     @property
     def upc(self) -> int:
         """Robot units per cell."""
-        return self.resolution * 2
+        # tenths of a cell, like the charger position; equals the former
+        # resolution * 2 when resolution is 5 (the X6 reports 4)
+        return 10
 
     def to_cell(self, x: float, y: float) -> tuple[float, float]:
         return (x + self.origin_x) / self.upc, (self.origin_y - y) / self.upc
@@ -158,11 +160,7 @@ def parse_map(raw: bytes) -> VacuumMap:
             continue
         vmap.rooms[room.room_id] = room
 
-    tail = raw[24 + clen:]
-    if len(tail) >= 13:
-        n = struct.unpack(">H", tail[7:9])[0]
-        if 13 + 4 * n <= len(tail):
-            vmap.path = [struct.unpack(">hh", tail[13 + 4 * i:17 + 4 * i]) for i in range(n)]
+    vmap.path = parse_path_file(raw[24 + clen:])
     return vmap
 
 
@@ -177,6 +175,17 @@ def parse_path_file(raw: bytes) -> list[tuple[int, int]]:
     if len(raw) < 17:
         return []
     n = struct.unpack(">H", raw[7:9])[0]
+
+    # Long paths may be LZ4 compressed (seen on the X6): bytes 11-12 hold the
+    # compressed size. Keep the raw data unless it expands to exactly n points.
+    clen = struct.unpack(">H", raw[11:13])[0]
+    if clen and 13 + clen <= len(raw):
+        try:
+            data = lz4_block_decompress(raw[13:13 + clen], n * 4)
+        except Exception:  # noqa: BLE001
+            data = b""
+        if len(data) == n * 4:
+            raw = raw[:13] + data
 
     def points(off: int) -> list[tuple[int, int]]:
         cnt = min(n, (len(raw) - off) // 4)

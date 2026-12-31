@@ -5,14 +5,19 @@ from homeassistant.components.button import ButtonEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from . import TuyaVacuumConfigEntry, protocol
-from .entity import TuyaVacuumEntity
+from . import TuyaVacuumConfigEntry
+from .entity import ConfigExtra, TuyaVacuumEntity
+
+# Consumable reset DPs (map reset, DP13, intentionally left out)
+RESETS = {"reset_edge_brush": "18", "reset_roll_brush": "20", "reset_filter": "22", "reset_mop": "24"}
 
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: TuyaVacuumConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
+    if coordinator.standard_protocol:
+        async_add_entities(ResetButton(coordinator, k, dp) for k, dp in RESETS.items())
     known: set[int] = set()
 
     @callback
@@ -49,4 +54,18 @@ class RoomCleanButton(TuyaVacuumEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         job = self.coordinator.room_defaults(self._room_id)
-        await self.coordinator.async_send_frame(protocol.build_room_clean([job]))
+        await self.coordinator.async_clean_rooms([job])
+
+
+class ResetButton(ConfigExtra, TuyaVacuumEntity, ButtonEntity):
+    """Reset a consumable counter after replacing the part."""
+
+    _attr_icon = "mdi:restore"
+
+    def __init__(self, coordinator, key: str, dp: str) -> None:
+        super().__init__(coordinator, key)
+        self._attr_translation_key = key
+        self._dp = dp
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_send({self._dp: True})

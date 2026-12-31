@@ -9,6 +9,8 @@ CONF_DEVICE_VERSION = "device_version"
 CONF_CLIENT_ID = "tuya_client_id"
 CONF_CLIENT_SECRET = "tuya_client_secret"
 CONF_REGION = "tuya_region"
+# Models that follow the standard Tuya laser-vacuum protocol (e.g. Liectroux X6)
+CONF_STANDARD_PROTOCOL = "standard_protocol"
 CONF_P2P_PASSWORD = "p2p_password"  # enables the live map (Tuya P2P over LAN)
 
 REGIONS = {

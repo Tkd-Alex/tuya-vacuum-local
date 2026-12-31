@@ -152,7 +152,10 @@ def parse_map(raw: bytes) -> VacuumMap:
         width=width, height=height, origin_x=h[4], origin_y=h[5],
         resolution=h[6] or 5, charger=(h[7] / 10, h[8] / 10), grid=grid,
     )
+    used = {v >> 2 for v in set(grid) if v < 0xF0}
     for room in _parse_rooms(data[width * height:], vmap.origin_x, vmap.origin_y, vmap.upc):
+        if room.room_id not in used:  # listed but has no cells: skip
+            continue
         vmap.rooms[room.room_id] = room
 
     tail = raw[24 + clen:]

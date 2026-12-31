@@ -391,7 +391,8 @@ class TuyaVacuumCard extends HTMLElement {
       $(".no-map").textContent = okMap ? "" : t.no_map;
       if (okMap && img.dataset.src !== pic + mapSt.state) {
         img.dataset.src = pic + mapSt.state;
-        img.src = pic;
+        // the proxy URL does not change: without this the browser keeps the old picture
+        img.src = `${pic}${pic.includes("?") ? "&" : "?"}state=${encodeURIComponent(mapSt.state)}`;
       }
       const pt = mapSt?.attributes?.path_time;
       const lang = this._hass?.locale?.language || "en";
